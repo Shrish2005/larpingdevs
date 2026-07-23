@@ -186,6 +186,7 @@ Every team member has the following roles at the project level:
 * roles/secretmanager.admin
 * roles/servicemanagement.quotaViewer
 * roles/serviceusage.serviceUsageConsumer
+* roles/spanner.admin
 * roles/speech.editor
 * roles/storage.admin
 * roles/storagetransfer.admin
@@ -248,6 +249,7 @@ Workload SA (`workload@hack-team-thelarpingdevs.iam.gserviceaccount.com`): Attac
 * roles/secretmanager.secretVersionAdder
 * roles/servicemanagement.quotaViewer
 * roles/serviceusage.serviceUsageConsumer
+* roles/spanner.databaseUser
 * roles/speech.client
 * roles/storage.objectViewer
 * roles/storagetransfer.transferAgent
@@ -263,6 +265,29 @@ The default service accounts are de-privileged. You **must** attach your Workloa
 **Limitations:**
 *   You have a budget of **EUR ~200**. Your team lead will receive spending notifications.
 *   You **cannot** create service accounts or service account keys. Use Workload Identity Federation.
+
+#### Gemini / Vertex AI :sparkles:
+
+Gemini models run on the Gemini Enterprise Agent Platform (the service previously called Vertex AI). Your project already has the `aiplatform.googleapis.com` API enabled and your Workload SA holds `roles/aiplatform.user`, so you can call Gemini without extra setup. There are no API keys to manage, so you authenticate the same way you would for any other GCP API.
+
+* **From your laptop:** sign in once with `gcloud auth application-default login`, then set your quota project with `gcloud auth application-default set-quota-project hack-team-thelarpingdevs`. The Google client libraries find these credentials automatically.
+* **From compute (Cloud Run, Cloud Functions, a VM, OpenShift):** attach your Workload SA `workload@hack-team-thelarpingdevs.iam.gserviceaccount.com` to the resource. Your code reads its credentials from the metadata server through Application Default Credentials, so you do not copy or store any secret.
+
+Install the current SDK with `pip install google-genai` and point it at Vertex:
+
+```python
+from google import genai
+
+client = genai.Client(vertexai=True, project="hack-team-thelarpingdevs", location="global")
+
+response = client.models.generate_content(
+    model="gemini-2.5-flash",
+    contents="Give me three ideas for a hackathon project.",
+)
+print(response.text)
+```
+
+The same code runs unchanged on your laptop and on your compute, because both resolve credentials through ADC. For per-service instructions on attaching the Workload SA and more examples, see **[GCP_SERVICE_ACCOUNTS.md](./GCP_SERVICE_ACCOUNTS.md)**.
 
 #### GitHub :bookmark_tabs:
 
@@ -339,6 +364,8 @@ A set of useful input variables has been populated for you:
     *   **Locally:** Run `gcloud auth login --update-adc`.
     *   **On GCP Compute:** Attach your Workload SA. [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) will handle the rest.
     *   **On OpenShift:** See the example in the [`openshift-api/`](./openshift-api/) directory.
+*   **How do I call Gemini / Vertex AI?**
+    *   Your project has the Vertex AI API enabled and your Workload SA can use it. Authenticate with ADC (as above), then use the `google-genai` SDK with `vertexai=True`. Copy-paste examples are in [GCP_SERVICE_ACCOUNTS.md](./GCP_SERVICE_ACCOUNTS.md#gemini-models-enterprise-agent-platform).
 *   **How do I deploy to Cloud Run / App Engine / Cloud Functions?**
     *   There are examples in this repository! See the [`.github/workflows/`](.github/workflows/) directory for `gcloud` examples and the `terraform/` directory for Terraform examples.
 
