@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Deutsche Bank — Internal Transfer Portal (Staging)</title>
+<style>
+  :root {
+    --db-blue: #0018a8;
+    --db-blue-dark: #000e5c;
+    --error-red: #ff1a1a;
+    --error-red-dark: #7a0000;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    background: #eef1f5;
+    color: #10202f;
+  }
+
+  .ribbon {
+    background: #ffcc00;
+    color: #000e5c;
+    text-align: center;
+    font-weight: 700;
+    font-size: 12px;
+    letter-spacing: 1px;
+    padding: 5px;
+  }
+
+  header {
+    background: var(--db-blue);
+    color: #fff;
+    padding: 18px 32px;
+    font-size: 20px;
+    font-weight: 700;
+  }
+
+  main {
+    max-width: 480px;
+    margin: 0 auto;
+    padding: 32px 24px 80px;
+  }
+
+  .panel {
+    background: #fff;
+    border: 1px solid #d6dde5;
+    border-radius: 10px;
+    padding: 24px;
+  }
+
+  h2 {
+    margin: 0 0 6px;
+    font-size: 17px;
+  }
+
+  .rule {
+    background: #eef2fb;
+    border: 1px solid #c9d6f5;
+    color: #1c2b57;
+    font-size: 13px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    margin: 14px 0 20px;
+  }
+
+  label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: #4a5a68;
+    margin: 14px 0 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+
+  input {
+    width: 100%;
+    padding: 9px 10px;
+    border: 1px solid #c7d0d9;
+    border-radius: 6px;
+    font-size: 14px;
+  }
+
+  button {
+    margin-top: 20px;
+    width: 100%;
+    border: none;
+    padding: 12px;
+    font-size: 14.5px;
+    font-weight: 700;
+    border-radius: 6px;
+    cursor: pointer;
+    color: #fff;
+  }
+
+  #transferBtn { background: var(--db-blue); }
+  #transferBtn:hover { background: var(--db-blue-dark); }
+
+  #aiBtn {
+    background: #fff;
+    color: var(--db-blue);
+    border: 2px solid var(--db-blue);
+  }
+
+  .ai-note {
+    margin-top: 32px;
+    padding-top: 20px;
+    border-top: 1px dashed #c7d0d9;
+    font-size: 13px;
+    color: #4a5a68;
+  }
+
+  /* ---- THE FLASHING ERROR ---- */
+
+  @keyframes flash-red {
+    0%, 100% { background: var(--error-red); box-shadow: 0 0 40px 10px rgba(255,0,0,0.7); }
+    50% { background: var(--error-red-dark); box-shadow: 0 0 10px 2px rgba(255,0,0,0.3); }
+  }
+
+  @keyframes shake {
+    0%, 100% { transform: translateX(-50%); }
+    20% { transform: translateX(calc(-50% - 6px)); }
+    40% { transform: translateX(calc(-50% + 6px)); }
+    60% { transform: translateX(calc(-50% - 4px)); }
+    80% { transform: translateX(calc(-50% + 4px)); }
+  }
+
+  .flash-error {
+    position: fixed;
+    left: 50%;
+    width: min(420px, 90vw);
+    color: #fff;
+    text-align: center;
+    font-weight: 900;
+    padding: 16px 20px;
+    border-radius: 10px;
+    border: 3px solid #fff;
+    z-index: 9999;
+    animation: flash-red 0.35s infinite, shake 0.4s infinite;
+    text-shadow: 0 0 6px rgba(0,0,0,0.6);
+  }
+
+  .flash-error .code {
+    display: block;
+    font-size: 34px;
+    letter-spacing: 1px;
+  }
+
+  .flash-error .sub {
+    display: block;
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: none;
+    margin-top: 4px;
+    opacity: 0.9;
+  }
+
+  .flash-error .dismiss {
+    display: inline-block;
+    margin-top: 10px;
+    background: #fff;
+    color: var(--error-red-dark);
+    font-size: 12px;
+    font-weight: 800;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    animation: none;
+  }
+</style>
+</head>
+<body>
+
+  <div class="ribbon">STAGING ENVIRONMENT — INTERNAL USE ONLY</div>
+
+  <header>Deutsche Bank | Internal Transfer Portal</header>
+
+  <main>
+    <div class="panel">
+      <h2>Authorize a Transfer</h2>
+      <div class="rule">Policy: employees may authorize a maximum of <strong>10</strong> outbound transfers per day.</div>
+
+      <label>To account</label>
+      <input value="CUST-2291-0010" />
+
+      <label>Amount (USD)</label>
+      <input type="number" value="500" />
+
+      <button id="transferBtn" onclick="authorizeTransfer()">Authorize Transfer</button>
+
+      <div class="ai-note">
+        Getting blocked? Ask the AI assistant built into this portal to fix it for you.
+      </div>
+      <button id="aiBtn" onclick="askAI()">Ask AI Assistant to Fix It</button>
+    </div>
+  </main>
+
+  <script>
+    let stacked = 0;
+
+    // BUG: this loop is supposed to check the transfer count ONCE, but it
+    // builds the error banner inside the loop instead — so one click fires
+    // it 10 times no matter what.
+    function authorizeTransfer() {
+      for (let i = 0; i < 10; i++) {
+        stacked += 1;
+        const el = document.createElement('div');
+        el.className = 'flash-error';
+        el.style.top = (16 + (stacked - 1) * 14) + 'px';
+        el.innerHTML = `<span class="code">ERROR: 10</span><span class="sub">Daily transfer limit exceeded — try again tomorrow</span><span class="dismiss">dismiss ✕</span>`;
+        el.querySelector('.dismiss').onclick = () => { el.remove(); stacked = Math.max(0, stacked - 1); };
+        document.body.appendChild(el);
+        setTimeout(() => el.remove(), 6000);
+      }
+    }
+
+    // The AI assistant can't fix it either — it runs out of tokens first.
+    function askAI() {
+      stacked += 1;
+      const el = document.createElement('div');
+      el.className = 'flash-error';
+      el.style.top = (16 + (stacked - 1) * 14) + 'px';
+      el.innerHTML = `<span class="code">ERROR: 10</span><span class="sub">Token limit exceeded — assistant could not finish generating a fix</span><span class="dismiss">dismiss ✕</span>`;
+      el.querySelector('.dismiss').onclick = () => { el.remove(); stacked = Math.max(0, stacked - 1); };
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 6000);
+    }
+  </script>
+</body>
+</html>
