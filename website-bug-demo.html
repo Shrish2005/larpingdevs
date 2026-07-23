@@ -15,6 +15,8 @@
     --accent: #3794ff;
     --error-red: #ff1a1a;
     --error-red-dark: #7a0000;
+    --ok-green: #2ecc71;
+    --ok-green-dark: #0f5c2e;
   }
 
   * { box-sizing: border-box; }
@@ -102,6 +104,8 @@
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
     display: flex;
+    align-items: center;
+    justify-content: space-between;
   }
 
   .tab {
@@ -116,6 +120,20 @@
     color: var(--text);
     border-top: 2px solid var(--accent);
   }
+
+  .run-btn {
+    margin-right: 10px;
+    background: #2ea043;
+    color: #fff;
+    border: none;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-weight: 700;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .run-btn:hover { background: #3fb950; }
 
   .code {
     flex: 1;
@@ -252,11 +270,69 @@
     text-transform: uppercase;
   }
 
+  .flash-error .sub,
+  .flash-success .sub {
+    display: block;
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: none;
+    margin-top: 8px;
+    opacity: 0.9;
+  }
+
   .flash-error .dismiss {
     display: inline-block;
     margin-top: 14px;
     background: #fff;
     color: var(--error-red-dark);
+    font-size: 13px;
+    font-weight: 800;
+    padding: 6px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+    animation: none;
+  }
+
+  /* ---- THE SUCCESS BANNER (agent fixed it, 0 tokens) ---- */
+
+  @keyframes flash-green {
+    0%, 100% { background: var(--ok-green); box-shadow: 0 0 60px 14px rgba(46,204,113,0.6); }
+    50% { background: var(--ok-green-dark); box-shadow: 0 0 14px 3px rgba(46,204,113,0.3); }
+  }
+
+  @keyframes pulse-scale {
+    0%, 100% { transform: translate(-50%, -50%) scale(1); }
+    50% { transform: translate(-50%, -50%) scale(1.05); }
+  }
+
+  .flash-success {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    width: min(520px, 92vw);
+    color: #fff;
+    text-align: center;
+    font-weight: 900;
+    padding: 28px 24px;
+    border-radius: 12px;
+    border: 4px solid #fff;
+    z-index: 9999;
+    animation: flash-green 0.5s infinite, pulse-scale 0.5s infinite;
+    text-shadow: 0 0 8px rgba(0,0,0,0.5);
+  }
+
+  .flash-success .code {
+    display: block;
+    font-size: 36px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+
+  .flash-success .dismiss {
+    display: inline-block;
+    margin-top: 14px;
+    background: #fff;
+    color: var(--ok-green-dark);
     font-size: 13px;
     font-weight: 800;
     padding: 6px 14px;
@@ -285,7 +361,10 @@
     </div>
 
     <div class="editor">
-      <div class="tabbar"><div class="tab active">transferConsole.js</div></div>
+      <div class="tabbar">
+        <div class="tab active">transferConsole.js</div>
+        <button class="run-btn" onclick="runCode()">▶ Run</button>
+      </div>
       <div class="code">
         <div class="gutter">1
 2
@@ -361,6 +440,23 @@
     document.getElementById('chatInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') askCopilot();
     });
+
+    // Odd runs = still broken (pre-fix), even runs = fixed. Lets the skit be
+    // replayed just by clicking Run again, no page reload needed.
+    let runCount = 0;
+    function runCode() {
+      runCount++;
+      const fixed = runCount % 2 === 0;
+
+      const el = document.createElement('div');
+      el.className = fixed ? 'flash-success' : 'flash-error';
+      el.innerHTML = fixed
+        ? `<span class="code">✅ Success</span><span class="sub">Fixed — ran locally, 0 tokens used</span><span class="dismiss">dismiss ✕</span>`
+        : `<span class="code">ERROR 10</span><span class="sub">authorizeTransfer() crashed — blocked 10 times</span><span class="dismiss">dismiss ✕</span>`;
+      el.querySelector('.dismiss').onclick = () => el.remove();
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 6000);
+    }
   </script>
 </body>
 </html>
