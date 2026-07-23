@@ -1,0 +1,68 @@
+{
+  "name": "bank-local-model-router",
+  "displayName": "Bank Local Model Router",
+  "description": "Routes VS Code chat requests to locally-hosted Ollama models: a general-prompting assistant and a coding agent.",
+  "version": "0.0.1",
+  "private": true,
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "categories": ["Chat", "Machine Learning"],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "bankLocal",
+          "title": "Bank Local Models",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "bankLocal": [
+        {
+          "id": "bankLocal.panel",
+          "name": "Local Models",
+          "type": "webview"
+        }
+      ]
+    },
+    "chatParticipants": [
+      {
+        "id": "bankLocal.general",
+        "name": "bank-general",
+        "fullName": "Bank Assistant (General)",
+        "description": "General-purpose local model for staff prompting (Q&A, drafting, summarization).",
+        "isSticky": true
+      },
+      {
+        "id": "bankLocal.code",
+        "name": "bank-code",
+        "fullName": "Bank Coding Agent",
+        "description": "Local coding-agent model for code generation, refactors, and directed edits.",
+        "isSticky": true
+      }
+    ],
+    "commands": [
+      {
+        "command": "bankLocal.checkModels",
+        "title": "Bank Local Models: Check Ollama Status"
+      },
+      {
+        "command": "bankLocal.applyCodeBlock",
+        "title": "Bank Local Models: Apply Code Block to Active Editor"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.93.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  }
+}
