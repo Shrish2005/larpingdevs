@@ -1,0 +1,63 @@
+{
+  "providers": {
+    "ollama": {
+      "type": "ollama",
+      "endpoint": "http://127.0.0.1:11434"
+    },
+    "anthropic": {
+      "type": "anthropic"
+    }
+  },
+  "models": [
+    {
+      "id": "local-general",
+      "provider": "ollama",
+      "model": "qwen2.5:0.5b-instruct",
+      "label": "Local · General (free)",
+      "tier": "local",
+      "roles": ["general"],
+      "costPerMInput": 0,
+      "costPerMOutput": 0,
+      "description": "TEST config: small model standing in for the general-prompting role. Replace by running scripts/setup-local-models.sh once on stronger hardware."
+    },
+    {
+      "id": "local-code",
+      "provider": "ollama",
+      "model": "qwen2.5-coder:1.5b",
+      "label": "Local · Code (free)",
+      "tier": "local",
+      "roles": ["code"],
+      "costPerMInput": 0,
+      "costPerMOutput": 0,
+      "description": "Coding-agent role with reliable tool-calling support for search_code/search_definition/write_file."
+    },
+    {
+      "id": "claude-haiku",
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "label": "Claude Haiku 4.5 (cloud, cheap)",
+      "tier": "cloud",
+      "roles": ["general", "code"],
+      "costPerMInput": 1,
+      "costPerMOutput": 5,
+      "description": "Cheapest cloud escalation tier — fast and cost-effective for moderate tasks the local model can't handle."
+    },
+    {
+      "id": "claude-sonnet",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5",
+      "label": "Claude Sonnet 5 (cloud, strongest)",
+      "tier": "cloud",
+      "roles": ["general", "code"],
+      "costPerMInput": 3,
+      "costPerMOutput": 15,
+      "description": "Highest-capability escalation tier, for hard or high-stakes tasks."
+    }
+  ],
+  "routing": {
+    "escalation": {
+      "maxLocalToolFailures": 2,
+      "complexityEscalateThreshold": 6
+    }
+  }
+}
