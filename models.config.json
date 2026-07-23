@@ -1,0 +1,13 @@
+{
+  "endpoint": "http://127.0.0.1:11434",
+  "roles": {
+    "general": {
+      "model": "qwen2.5:0.5b-instruct",
+      "description": "TEST config: small model standing in for the general-prompting role. Replace by running scripts/setup-local-models.sh once on stronger hardware."
+    },
+    "code": {
+      "model": "qwen2.5:0.5b-instruct",
+      "description": "TEST config: small model standing in for the coding-agent role. Replace by running scripts/setup-local-models.sh once on stronger hardware."
+    }
+  }
+}
