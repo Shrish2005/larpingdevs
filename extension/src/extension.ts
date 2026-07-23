@@ -88,7 +88,7 @@ function makeHandler(config: ModelsConfig, role: 'general' | 'code'): vscode.Cha
 export function activate(context: vscode.ExtensionContext): void {
   const config = loadModelsConfig();
 
-  const viewProvider = new BankLocalViewProvider(context.extensionUri);
+  const viewProvider = new BankLocalViewProvider(context);
   const view = vscode.window.registerWebviewViewProvider(BankLocalViewProvider.viewType, viewProvider);
 
   const general = vscode.chat.createChatParticipant('bankLocal.general', makeHandler(config, 'general'));

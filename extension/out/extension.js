@@ -113,7 +113,7 @@ function makeHandler(config, role) {
 }
 function activate(context) {
     const config = (0, router_1.loadModelsConfig)();
-    const viewProvider = new webviewProvider_1.BankLocalViewProvider(context.extensionUri);
+    const viewProvider = new webviewProvider_1.BankLocalViewProvider(context);
     const view = vscode.window.registerWebviewViewProvider(webviewProvider_1.BankLocalViewProvider.viewType, viewProvider);
     const general = vscode.chat.createChatParticipant('bankLocal.general', makeHandler(config, 'general'));
     const code = vscode.chat.createChatParticipant('bankLocal.code', makeHandler(config, 'code'));
