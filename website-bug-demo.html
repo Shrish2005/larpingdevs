@@ -3,11 +3,16 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Deutsche Bank — Internal Transfer Portal (Staging)</title>
+<title>transferConsole.js — Editor</title>
 <style>
   :root {
-    --db-blue: #0018a8;
-    --db-blue-dark: #000e5c;
+    --bg: #1e1e1e;
+    --bg-panel: #252526;
+    --bg-active: #2d2d2d;
+    --border: #3a3a3a;
+    --text: #d4d4d4;
+    --text-dim: #8a8a8a;
+    --accent: #3794ff;
     --error-red: #ff1a1a;
     --error-red-dark: #7a0000;
   }
@@ -16,143 +21,245 @@
 
   body {
     margin: 0;
+    height: 100vh;
     font-family: 'Segoe UI', system-ui, sans-serif;
-    background: #eef1f5;
-    color: #10202f;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
 
-  .ribbon {
-    background: #ffcc00;
-    color: #000e5c;
-    text-align: center;
-    font-weight: 700;
-    font-size: 12px;
-    letter-spacing: 1px;
-    padding: 5px;
+  /* fake window title bar */
+  .titlebar {
+    background: #323233;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    gap: 8px;
+    flex-shrink: 0;
+    -webkit-app-region: drag;
   }
 
-  header {
-    background: var(--db-blue);
-    color: #fff;
-    padding: 18px 32px;
-    font-size: 20px;
-    font-weight: 700;
+  .dot { width: 12px; height: 12px; border-radius: 50%; }
+  .dot.red { background: #ff5f56; }
+  .dot.yellow { background: #ffbd2e; }
+  .dot.green { background: #27c93f; }
+
+  .titlebar .name {
+    margin-left: 12px;
+    font-size: 12.5px;
+    color: var(--text-dim);
   }
 
-  main {
-    max-width: 480px;
-    margin: 0 auto;
-    padding: 32px 24px 80px;
+  .workspace {
+    flex: 1;
+    display: flex;
+    min-height: 0;
   }
 
-  .panel {
-    background: #fff;
-    border: 1px solid #d6dde5;
-    border-radius: 10px;
-    padding: 24px;
+  /* fake file explorer */
+  .sidebar {
+    width: 200px;
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border);
+    padding: 10px 0;
+    flex-shrink: 0;
   }
 
-  h2 {
-    margin: 0 0 6px;
-    font-size: 17px;
-  }
-
-  .rule {
-    background: #eef2fb;
-    border: 1px solid #c9d6f5;
-    color: #1c2b57;
-    font-size: 13px;
-    padding: 10px 12px;
-    border-radius: 6px;
-    margin: 14px 0 20px;
-  }
-
-  label {
-    display: block;
-    font-size: 12px;
-    font-weight: 600;
-    color: #4a5a68;
-    margin: 14px 0 4px;
+  .sidebar .section {
+    font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.4px;
+    color: var(--text-dim);
+    padding: 4px 16px;
+    letter-spacing: 0.5px;
   }
 
-  input {
-    width: 100%;
-    padding: 9px 10px;
-    border: 1px solid #c7d0d9;
-    border-radius: 6px;
-    font-size: 14px;
+  .sidebar .file {
+    padding: 4px 16px 4px 24px;
+    font-size: 13px;
+    color: var(--text-dim);
+    white-space: nowrap;
   }
 
-  button {
-    margin-top: 20px;
-    width: 100%;
-    border: none;
+  .sidebar .file.active {
+    background: var(--bg-active);
+    color: var(--text);
+    border-left: 2px solid var(--accent);
+    padding-left: 22px;
+  }
+
+  /* editor */
+  .editor {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .tabbar {
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+  }
+
+  .tab {
+    padding: 8px 16px;
+    font-size: 13px;
+    color: var(--text-dim);
+    border-right: 1px solid var(--border);
+  }
+
+  .tab.active {
+    background: var(--bg);
+    color: var(--text);
+    border-top: 2px solid var(--accent);
+  }
+
+  .code {
+    flex: 1;
+    display: flex;
+    overflow: auto;
+    font-family: 'Cascadia Code', Consolas, 'Courier New', monospace;
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+
+  .gutter {
+    padding: 12px 12px 12px 16px;
+    color: #6a6a6a;
+    text-align: right;
+    user-select: none;
+    background: var(--bg);
+  }
+
+  .lines {
+    padding: 12px 0;
+    white-space: pre;
+    flex: 1;
+  }
+
+  .kw { color: #569cd6; }
+  .fn { color: #dcdcaa; }
+  .cm { color: #6a9955; }
+  .str { color: #ce9178; }
+  .num { color: #b5cea8; }
+
+  /* copilot chat panel */
+  .copilot {
+    width: 320px;
+    background: var(--bg-panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+
+  .copilot-header {
+    padding: 10px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .chat-log {
+    flex: 1;
+    overflow-y: auto;
     padding: 12px;
-    font-size: 14.5px;
-    font-weight: 700;
-    border-radius: 6px;
-    cursor: pointer;
-    color: #fff;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
-  #transferBtn { background: var(--db-blue); }
-  #transferBtn:hover { background: var(--db-blue-dark); }
+  .msg {
+    font-size: 12.5px;
+    line-height: 1.5;
+    padding: 8px 10px;
+    border-radius: 6px;
+    max-width: 100%;
+  }
+
+  .msg.dev { background: var(--bg-active); }
+  .msg.ai { background: #1f2937; color: #d7e3f4; }
+
+  .chat-input {
+    border-top: 1px solid var(--border);
+    padding: 10px;
+    display: flex;
+    gap: 6px;
+  }
+
+  .chat-input input {
+    flex: 1;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+  }
+
+  .chat-input button {
+    background: var(--accent);
+    border: none;
+    color: #fff;
+    padding: 0 14px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
 
   /* ---- THE FLASHING ERROR ---- */
 
   @keyframes flash-red {
-    0%, 100% { background: var(--error-red); box-shadow: 0 0 40px 10px rgba(255,0,0,0.7); }
-    50% { background: var(--error-red-dark); box-shadow: 0 0 10px 2px rgba(255,0,0,0.3); }
+    0%, 100% { background: var(--error-red); box-shadow: 0 0 60px 14px rgba(255,0,0,0.75); }
+    50% { background: var(--error-red-dark); box-shadow: 0 0 14px 3px rgba(255,0,0,0.35); }
   }
 
   @keyframes shake {
-    0%, 100% { transform: translateX(-50%); }
-    20% { transform: translateX(calc(-50% - 6px)); }
-    40% { transform: translateX(calc(-50% + 6px)); }
-    60% { transform: translateX(calc(-50% - 4px)); }
-    80% { transform: translateX(calc(-50% + 4px)); }
+    0%, 100% { transform: translate(-50%, -50%); }
+    20% { transform: translate(calc(-50% - 8px), -50%); }
+    40% { transform: translate(calc(-50% + 8px), -50%); }
+    60% { transform: translate(calc(-50% - 5px), -50%); }
+    80% { transform: translate(calc(-50% + 5px), -50%); }
   }
 
   .flash-error {
     position: fixed;
+    top: 50%;
     left: 50%;
-    width: min(420px, 90vw);
+    width: min(520px, 92vw);
     color: #fff;
     text-align: center;
     font-weight: 900;
-    padding: 16px 20px;
-    border-radius: 10px;
-    border: 3px solid #fff;
+    padding: 28px 24px;
+    border-radius: 12px;
+    border: 4px solid #fff;
     z-index: 9999;
-    animation: flash-red 0.35s infinite, shake 0.4s infinite;
-    text-shadow: 0 0 6px rgba(0,0,0,0.6);
+    animation: flash-red 0.3s infinite, shake 0.35s infinite;
+    text-shadow: 0 0 8px rgba(0,0,0,0.6);
   }
 
   .flash-error .code {
     display: block;
-    font-size: 34px;
+    font-size: 36px;
     letter-spacing: 1px;
-  }
-
-  .flash-error .sub {
-    display: block;
-    font-size: 12px;
-    font-weight: 700;
-    text-transform: none;
-    margin-top: 4px;
-    opacity: 0.9;
+    text-transform: uppercase;
   }
 
   .flash-error .dismiss {
     display: inline-block;
-    margin-top: 10px;
+    margin-top: 14px;
     background: #fff;
     color: var(--error-red-dark);
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 800;
-    padding: 4px 10px;
+    padding: 6px 14px;
     border-radius: 999px;
     cursor: pointer;
     animation: none;
@@ -161,43 +268,99 @@
 </head>
 <body>
 
-  <div class="ribbon">STAGING ENVIRONMENT — INTERNAL USE ONLY</div>
+  <div class="titlebar">
+    <span class="dot red"></span>
+    <span class="dot yellow"></span>
+    <span class="dot green"></span>
+    <span class="name">transferConsole.js — DevBox (Editor)</span>
+  </div>
 
-  <header>Deutsche Bank | Internal Transfer Portal</header>
-
-  <main>
-    <div class="panel">
-      <h2>Authorize a Transfer</h2>
-      <div class="rule">Policy: employees may authorize a maximum of <strong>10</strong> outbound transfers per day.</div>
-
-      <label>To account</label>
-      <input value="CUST-2291-0010" />
-
-      <label>Amount (USD)</label>
-      <input type="number" value="500" />
-
-      <button id="transferBtn" onclick="authorizeTransfer()">Authorize Transfer</button>
+  <div class="workspace">
+    <div class="sidebar">
+      <div class="section">Explorer</div>
+      <div class="file">policy.md</div>
+      <div class="file">index.html</div>
+      <div class="file active">transferConsole.js</div>
+      <div class="file">test.spec.js</div>
     </div>
-  </main>
+
+    <div class="editor">
+      <div class="tabbar"><div class="tab active">transferConsole.js</div></div>
+      <div class="code">
+        <div class="gutter">1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12</div>
+        <div class="lines"><span class="cm">// Policy BANK-1010: max 10 outbound transfers per day</span>
+<span class="kw">const</span> dailyTransferLimit = <span class="num">10</span>;
+
+<span class="kw">function</span> <span class="fn">authorizeTransfer</span>(transactionsToday) {
+  <span class="kw">for</span> (<span class="kw">let</span> i = <span class="num">0</span>; i &lt; transactionsToday.length; i++) {
+    <span class="kw">if</span> (transactionsToday.length &gt;= dailyTransferLimit) {
+      <span class="fn">flashError</span>(<span class="str">'Daily transfer limit of 10 reached'</span>);
+    }
+  }
+}
+
+<span class="cm">// TODO: why does this fire 10 times per click? — asked Copilot, no luck</span></div>
+      </div>
+    </div>
+
+    <div class="copilot">
+      <div class="copilot-header">✨ Copilot Chat</div>
+      <div class="chat-log" id="chatLog">
+        <div class="msg dev">why does authorizeTransfer() flash the error 10 times instead of once?</div>
+        <div class="msg ai">Great question — let me pull in the full repo, the BANK-1010 policy PDF, and the last 90 days of transaction logs so I can be thorough...</div>
+      </div>
+      <div class="chat-input">
+        <input id="chatInput" placeholder="Ask Copilot..." />
+        <button onclick="askCopilot()">Send</button>
+      </div>
+    </div>
+  </div>
 
   <script>
-    let stacked = 0;
+    function askCopilot() {
+      const input = document.getElementById('chatInput');
+      const text = input.value.trim() || 'please just fix the bug';
+      input.value = '';
 
-    // BUG: this loop is supposed to check the transfer count ONCE, but it
-    // builds the error banner inside the loop instead — so one click fires
-    // it 10 times no matter what.
-    function authorizeTransfer() {
-      for (let i = 0; i < 10; i++) {
-        stacked += 1;
+      const chatLog = document.getElementById('chatLog');
+
+      const devMsg = document.createElement('div');
+      devMsg.className = 'msg dev';
+      devMsg.textContent = text;
+      chatLog.appendChild(devMsg);
+
+      const thinking = document.createElement('div');
+      thinking.className = 'msg ai';
+      thinking.textContent = 'Thinking...';
+      chatLog.appendChild(thinking);
+      chatLog.scrollTop = chatLog.scrollHeight;
+
+      setTimeout(() => {
+        thinking.remove();
+
         const el = document.createElement('div');
         el.className = 'flash-error';
-        el.style.top = (16 + (stacked - 1) * 14) + 'px';
-        el.innerHTML = `<span class="code">ERROR: 10</span><span class="sub">Daily transfer limit exceeded — try again tomorrow</span><span class="dismiss">dismiss ✕</span>`;
-        el.querySelector('.dismiss').onclick = () => { el.remove(); stacked = Math.max(0, stacked - 1); };
+        el.innerHTML = `<span class="code">ERROR 10: TOKEN LIMIT EXCEEDED</span><span class="dismiss">dismiss ✕</span>`;
+        el.querySelector('.dismiss').onclick = () => el.remove();
         document.body.appendChild(el);
         setTimeout(() => el.remove(), 6000);
-      }
+      }, 800);
     }
+
+    document.getElementById('chatInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') askCopilot();
+    });
   </script>
 </body>
 </html>
