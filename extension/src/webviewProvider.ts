@@ -6,6 +6,7 @@ import { buildProviders } from './providers/registry';
 import { ChatProvider } from './providers/types';
 import { loadModelsConfig, modelsForRole, ModelSpec, ModelsConfig, Role } from './router';
 import { TOOL_DEFINITIONS, executeTool } from './tools';
+import { buildPayload, applyContext, getMaxContextLines } from './context';
 
 const TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((t) => t.function.name));
 
@@ -58,17 +59,20 @@ const SYSTEM_PROMPTS: Record<Role, string> = {
     'You are a helpful assistant for bank staff. Answer clearly and concisely. ' +
     'Do not fabricate figures, policies, or regulations; say when you are unsure.',
   code:
-    'You are a coding agent operating inside VS Code with direct access to the open workspace via tools: ' +
-    'list_files, read_file, search_code, search_definition, edit_file, and write_file. When asked to fix a bug, ' +
-    'do not guess — first call search_code with keywords from the error message, stack trace, or symptom (e.g. ' +
-    '"TypeError, handleSubmit, null pointer") to locate the relevant files. Once you spot a suspicious symbol ' +
-    'in those results, call search_definition on it to jump straight to where it is actually defined, then ' +
-    'read_file to see the exact current text around the bug before editing. To fix the bug, call edit_file with ' +
-    'the exact broken snippet as old_content (copied verbatim from read_file, matching whitespace) and the fix ' +
-    'as new_content — this is strongly preferred over write_file for existing files, since it changes only what ' +
-    'is broken. Only use write_file when creating a brand-new file or intentionally replacing an entire file. ' +
-    'Call exactly one tool at a time and wait for its result before deciding the next step. Keep edits minimal ' +
-    'and directly relevant to the request. After making changes, briefly summarize what you changed and why.',
+    'You are a coding agent operating inside VS Code with direct access to the open workspace via 10 tools: ' +
+    'list_files, read_file, search_code, edit_file, write_file, delete_file, run_command, run_tests, ask_planner, ' +
+    'and mark_task_done. When asked to fix a bug, do not guess — first call search_code with keywords from the ' +
+    'error message, stack trace, or symptom (e.g. "TypeError, handleSubmit, null pointer") to locate the relevant ' +
+    'files, then read_file to see the exact current text around the bug before editing. To fix the bug, call ' +
+    'edit_file with the exact broken snippet as old_content (copied verbatim from read_file, matching whitespace) ' +
+    'and the fix as new_content — this is strongly preferred over write_file for existing files, since it changes ' +
+    'only what is broken. Only use write_file when creating a brand-new file or intentionally replacing an entire ' +
+    'file; use delete_file for cleanup. Use run_tests to verify a fix before declaring it done, and run_command ' +
+    'only for things no other tool covers (it prompts the user for approval, so expect it to be rejected if ' +
+    'unnecessary). Call ask_planner only when the task genuinely needs more reasoning or context than you can ' +
+    'provide — not as a first resort. Call exactly one tool at a time and wait for its result before deciding the ' +
+    'next step. Keep edits minimal and directly relevant to the request. Once the requested change is complete ' +
+    '(verified with run_tests if applicable), call mark_task_done with a brief summary instead of trailing off.',
 };
 
 const MAX_AGENT_ITERATIONS = 12;
@@ -407,7 +411,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
 
   private setTitleIfNeeded(session: StoredSession, prompt: string): void {
     if (session.title === 'New chat') {
-      session.title = prompt.length > 60 ? prompt.slice(0, 5) + '…' : prompt;
+      session.title = prompt.length > 60 ? prompt.slice(0, 57) + '…' : prompt;
     }
   }
 
@@ -465,7 +469,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     if (session.modelHistory.length === 0) {
       session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[role] });
     }
-    session.modelHistory.push({ role: 'user', content: prompt });
+    const payload = buildPayload(prompt, getMaxContextLines());
+    session.modelHistory.push({ role: 'user', content: applyContext(payload) });
     session.displayLog.push({ kind: 'user', text: prompt });
     this.setTitleIfNeeded(session, prompt);
     this.postTabs(role);
@@ -545,7 +550,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     if (session.modelHistory.length === 0) {
       session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[role] });
     }
-    session.modelHistory.push({ role: 'user', content: prompt });
+    const payload = buildPayload(prompt, getMaxContextLines());
+    session.modelHistory.push({ role: 'user', content: applyContext(payload) });
     session.displayLog.push({ kind: 'user', text: prompt });
     this.setTitleIfNeeded(session, prompt);
     this.postTabs(role);
@@ -596,13 +602,44 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
         }
 
         let sawToolError = false;
+        let taskDoneSummary: string | undefined;
         for (const call of toolCalls) {
           session.displayLog.push({ kind: 'tool-call', name: call.function.name, args: call.function.arguments });
           this.postEvent(role, session.id, { type: 'agent-tool-call', name: call.function.name, args: call.function.arguments });
-          const toolResult = await executeTool(call.function.name, call.function.arguments);
-          if (toolResult.startsWith('Error running') || toolResult.startsWith('Unknown tool')) {
-            sawToolError = true;
+
+          let toolResult: string;
+          if (call.function.name === 'ask_planner') {
+            const reason = String(call.function.arguments.reason ?? '');
+            const cloudCandidates = modelsForRole(this.config.models, role)
+              .filter((m) => m.tier === 'cloud' && this.providers[m.provider])
+              .sort((a, b) => a.costPerMInput - b.costPerMInput);
+            const target = cloudCandidates[0];
+            if (target && target.id !== model.id) {
+              model = target;
+              provider = this.providers[target.provider];
+              const note = `Escalating to ${target.label}: ${reason}`;
+              session.displayLog.push({ kind: 'agent-note', text: note });
+              this.postEvent(role, session.id, { type: 'agent-note', text: note });
+              toolResult = `Escalated to ${target.label}. Continue the task using this model.`;
+            } else if (target) {
+              toolResult = `Already running on ${model.label}, the strongest available model. Continue with your best effort.`;
+            } else {
+              const note = 'ask_planner: no cloud model is available to escalate to (not configured, or no Claude API key set) — continuing locally.';
+              session.displayLog.push({ kind: 'agent-note', text: note });
+              this.postEvent(role, session.id, { type: 'agent-note', text: note });
+              toolResult = 'Escalation unavailable. Continue with your best effort on the current model.';
+            }
+          } else {
+            toolResult = await executeTool(call.function.name, call.function.arguments);
+            if (toolResult.startsWith('Error running') || toolResult.startsWith('Unknown tool')) {
+              sawToolError = true;
+            }
           }
+
+          if (call.function.name === 'mark_task_done') {
+            taskDoneSummary = String(call.function.arguments.summary ?? '');
+          }
+
           const truncated =
             toolResult.length > MAX_TOOL_RESULT_CHARS
               ? toolResult.slice(0, MAX_TOOL_RESULT_CHARS) + '\n… (truncated)'
@@ -610,6 +647,16 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
           session.displayLog.push({ kind: 'tool-result', name: call.function.name, text: truncated });
           this.postEvent(role, session.id, { type: 'agent-tool-result', name: call.function.name, result: truncated });
           session.modelHistory.push({ role: 'tool', content: truncated, tool_call_id: call.id ?? call.function.name });
+        }
+
+        if (taskDoneSummary !== undefined) {
+          session.displayLog.push({ kind: 'assistant', text: taskDoneSummary });
+          this.postEvent(role, session.id, { type: 'delta', text: taskDoneSummary });
+          this.postEvent(role, session.id, { type: 'done' });
+          this.abortControllers.delete(session.id);
+          this.postTabs(role);
+          await this.persistSession(session);
+          return;
         }
 
         if (sawToolError && model.tier === 'local') {

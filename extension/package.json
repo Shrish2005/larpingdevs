@@ -65,7 +65,22 @@
         "command": "bankLocal.clearAnthropicApiKey",
         "title": "Bank Local Models: Clear Claude API Key"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Bank Local Models",
+      "properties": {
+        "bankLocal.maxContextLines": {
+          "type": "number",
+          "default": 400,
+          "description": "Maximum lines of the active file to send as context. Larger files are truncated (around the selection if one exists, otherwise from the top)."
+        },
+        "bankLocal.testCommand": {
+          "type": "string",
+          "default": "npm test",
+          "description": "Command the code agent's run_tests tool executes to run the project's test suite."
+        }
+      }
+    }
   },
   "scripts": {
     "compile": "tsc -p ./",

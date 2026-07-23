@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.TOOL_DEFINITIONS = void 0;
 exports.executeTool = executeTool;
 const vscode = __importStar(require("vscode"));
+const child_process_1 = require("child_process");
 const EXCLUDE_GLOB = '**/{node_modules,.git,out,dist,build}/**';
 const MAX_LIST_RESULTS = 200;
 const MAX_SEARCH_MATCHES = 40;
@@ -96,22 +97,6 @@ exports.TOOL_DEFINITIONS = [
     {
         type: 'function',
         function: {
-            name: 'search_definition',
-            description: 'Find where a function, class, variable, interface, or type is defined (not just referenced). ' +
-                'Use this after search_code turns up a symbol name, to jump straight to its source definition ' +
-                'across common languages (JS/TS, Python, Go, Java/C#, Rust).',
-            parameters: {
-                type: 'object',
-                properties: {
-                    symbol: { type: 'string', description: 'The exact name of the function, class, or variable to find the definition of.' },
-                },
-                required: ['symbol'],
-            },
-        },
-    },
-    {
-        type: 'function',
-        function: {
             name: 'write_file',
             description: 'Create a brand-new file, or fully overwrite an existing one, with the given complete text content. ' +
                 'Always pass the complete intended file contents, not a partial diff. For fixing a bug in an existing ' +
@@ -142,6 +127,79 @@ exports.TOOL_DEFINITIONS = [
                     new_content: { type: 'string', description: 'The replacement text.' },
                 },
                 required: ['path', 'old_content', 'new_content'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'delete_file',
+            description: 'Delete a file from the workspace (sent to the OS trash, not permanently erased). Use for cleanup, e.g. removing a file you created by mistake.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    path: { type: 'string', description: 'File path relative to the workspace root.' },
+                },
+                required: ['path'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'run_command',
+            description: 'Run an arbitrary shell command in the workspace root. The user is shown the exact command and must ' +
+                'approve it before it runs — expect it to be rejected if it looks unnecessary or destructive. Prefer a ' +
+                'more specific tool (read_file, search_code, run_tests, etc.) when one applies; use this for things like ' +
+                'checking a tool version, running a build, or invoking a CLI you don\'t have a dedicated tool for.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    command: { type: 'string', description: 'The shell command to run.' },
+                },
+                required: ['command'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'run_tests',
+            description: 'Run the project\'s test suite using the configured test command (bankLocal.testCommand setting, default "npm test"). No approval prompt, since the command is fixed by workspace configuration, not written by you.',
+            parameters: {
+                type: 'object',
+                properties: {},
+                required: [],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'ask_planner',
+            description: 'Escalate to a stronger cloud model when this task genuinely needs more reasoning, context, or ' +
+                'capability than you can provide — not as a first resort. Explain what you need help with; if a cloud ' +
+                'model is available, the rest of the conversation continues on it.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    reason: { type: 'string', description: 'Why this task needs escalation.' },
+                },
+                required: ['reason'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'mark_task_done',
+            description: 'Call this once the requested change is complete (and verified with run_tests if applicable) to end the turn with a summary, instead of trailing off.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    summary: { type: 'string', description: 'Brief summary of what was accomplished.' },
+                },
+                required: ['summary'],
             },
         },
     },
@@ -246,52 +304,24 @@ async function searchCode(query, context) {
     const suffix = totalHits >= MAX_SEARCH_MATCHES ? `\n… (truncated at ${MAX_SEARCH_MATCHES} total hits)` : '';
     return out.join('\n\n') + suffix;
 }
-const DEFINITION_PATTERNS = (symbol) => [
-    new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?function\\s*\\*?\\s+${symbol}\\s*\\(`),
-    new RegExp(`\\b(?:export\\s+)?(?:const|let|var)\\s+${symbol}\\s*[:=]`),
-    new RegExp(`\\bdef\\s+${symbol}\\s*\\(`),
-    new RegExp(`\\bfunc\\s*(?:\\([^)]*\\))?\\s+${symbol}\\s*\\(`),
-    new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?class\\s+${symbol}\\b`),
-    new RegExp(`\\b(?:export\\s+)?(?:interface|type)\\s+${symbol}\\b`),
-    new RegExp(`\\b(?:public|private|protected|internal|static|final)[\\w<>\\[\\],\\s]*\\b${symbol}\\s*\\(`),
-    new RegExp(`\\b(?:struct|enum|trait|impl)\\s+${symbol}\\b`),
-];
-async function searchDefinition(symbol) {
-    if (!symbol.trim()) {
-        return 'search_definition requires a non-empty symbol name.';
-    }
-    const escaped = symbol.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const patterns = DEFINITION_PATTERNS(escaped);
-    const uris = await vscode.workspace.findFiles('**/*', EXCLUDE_GLOB, 2000);
-    const results = [];
-    for (const uri of uris) {
-        if (results.length >= MAX_SEARCH_MATCHES) {
-            break;
-        }
-        let text;
-        try {
-            const bytes = await vscode.workspace.fs.readFile(uri);
-            if (bytes.byteLength > MAX_FILE_BYTES) {
-                continue;
+const COMMAND_TIMEOUT_MS = 30_000;
+const TEST_TIMEOUT_MS = 120_000;
+const MAX_COMMAND_BUFFER = 10 * 1024 * 1024;
+/** Runs a shell command in the workspace root, capping wall-clock time so a stuck command can't hang the extension. */
+function runShellCommand(command, timeoutMs) {
+    const root = workspaceRoot();
+    return new Promise((resolve) => {
+        (0, child_process_1.exec)(command, { cwd: root.uri.fsPath, timeout: timeoutMs, maxBuffer: MAX_COMMAND_BUFFER }, (error, stdout, stderr) => {
+            const output = [stdout, stderr].filter((s) => s.trim()).join('\n');
+            if (error) {
+                const timedOut = !!error.killed && error.signal === 'SIGTERM';
+                resolve(`Command exited with error${timedOut ? ' (timed out)' : ` (${error.message})`}:\n${output || '(no output)'}`);
             }
-            text = Buffer.from(bytes).toString('utf8');
-        }
-        catch {
-            continue;
-        }
-        const lines = text.split('\n');
-        const relPath = vscode.workspace.asRelativePath(uri, false);
-        for (let i = 0; i < lines.length && results.length < MAX_SEARCH_MATCHES; i++) {
-            if (patterns.some((p) => p.test(lines[i]))) {
-                results.push(`${relPath}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+            else {
+                resolve(output || '(no output)');
             }
-        }
-    }
-    if (results.length === 0) {
-        return `No definition found for "${symbol}". It may be defined dynamically, imported from a dependency, or named differently.`;
-    }
-    const suffix = results.length === MAX_SEARCH_MATCHES ? `\n… (truncated at ${MAX_SEARCH_MATCHES} results)` : '';
-    return results.join('\n') + suffix;
+        });
+    });
 }
 async function writeFile(relativePath, content) {
     const uri = resolveUri(relativePath);
@@ -368,6 +398,30 @@ async function editFile(relativePath, oldContent, newContent) {
     const newLineCount = newContent.split('\n').length;
     return `Edited "${relativePath}" at line ${lineNumber} (replaced ${oldLineCount} line(s) with ${newLineCount} line(s)).`;
 }
+async function deleteFile(relativePath) {
+    const uri = resolveUri(relativePath);
+    try {
+        await vscode.workspace.fs.delete(uri, { useTrash: true });
+    }
+    catch (err) {
+        return `Could not delete "${relativePath}": ${String(err instanceof Error ? err.message : err)}`;
+    }
+    return `Deleted "${relativePath}" (sent to trash).`;
+}
+async function runCommand(command) {
+    if (!command.trim()) {
+        return 'run_command requires a non-empty command.';
+    }
+    const choice = await vscode.window.showWarningMessage(`Allow the code agent to run this command in the workspace?\n\n${command}`, { modal: true }, 'Run', 'Cancel');
+    if (choice !== 'Run') {
+        return 'User declined to run this command.';
+    }
+    return runShellCommand(command, COMMAND_TIMEOUT_MS);
+}
+async function runTests() {
+    const command = vscode.workspace.getConfiguration('bankLocal').get('testCommand', 'npm test');
+    return runShellCommand(command, TEST_TIMEOUT_MS);
+}
 /** Executes a tool call by name with pre-parsed JSON arguments, returning text to feed back to the model. */
 async function executeTool(name, args) {
     try {
@@ -378,12 +432,20 @@ async function executeTool(name, args) {
                 return await readFile(String(args.path ?? ''));
             case 'search_code':
                 return await searchCode(String(args.query ?? ''), typeof args.context === 'number' ? args.context : undefined);
-            case 'search_definition':
-                return await searchDefinition(String(args.symbol ?? ''));
             case 'write_file':
                 return await writeFile(String(args.path ?? ''), String(args.content ?? ''));
             case 'edit_file':
                 return await editFile(String(args.path ?? ''), String(args.old_content ?? ''), String(args.new_content ?? ''));
+            case 'delete_file':
+                return await deleteFile(String(args.path ?? ''));
+            case 'run_command':
+                return await runCommand(String(args.command ?? ''));
+            case 'run_tests':
+                return await runTests();
+            case 'mark_task_done':
+                return `Marked done: ${String(args.summary ?? '')}`;
+            case 'ask_planner':
+                return 'ask_planner must be handled by the calling agent loop, not executed directly.';
             default:
                 return `Unknown tool "${name}".`;
         }

@@ -1,0 +1,23 @@
+{
+  "name": "localforge-mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MCP server exposing a workspace (files, symbols, imports, layout) as structured, queryable resources for the LocalForge planner.",
+  "main": "./dist/index.js",
+  "bin": {
+    "localforge-mcp-server": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  }
+}
