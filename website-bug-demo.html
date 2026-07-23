@@ -100,20 +100,6 @@
   #transferBtn { background: var(--db-blue); }
   #transferBtn:hover { background: var(--db-blue-dark); }
 
-  #aiBtn {
-    background: #fff;
-    color: var(--db-blue);
-    border: 2px solid var(--db-blue);
-  }
-
-  .ai-note {
-    margin-top: 32px;
-    padding-top: 20px;
-    border-top: 1px dashed #c7d0d9;
-    font-size: 13px;
-    color: #4a5a68;
-  }
-
   /* ---- THE FLASHING ERROR ---- */
 
   @keyframes flash-red {
@@ -191,11 +177,6 @@
       <input type="number" value="500" />
 
       <button id="transferBtn" onclick="authorizeTransfer()">Authorize Transfer</button>
-
-      <div class="ai-note">
-        Getting blocked? Ask the AI assistant built into this portal to fix it for you.
-      </div>
-      <button id="aiBtn" onclick="askAI()">Ask AI Assistant to Fix It</button>
     </div>
   </main>
 
@@ -216,18 +197,6 @@
         document.body.appendChild(el);
         setTimeout(() => el.remove(), 6000);
       }
-    }
-
-    // The AI assistant can't fix it either — it runs out of tokens first.
-    function askAI() {
-      stacked += 1;
-      const el = document.createElement('div');
-      el.className = 'flash-error';
-      el.style.top = (16 + (stacked - 1) * 14) + 'px';
-      el.innerHTML = `<span class="code">ERROR: 10</span><span class="sub">Token limit exceeded — assistant could not finish generating a fix</span><span class="dismiss">dismiss ✕</span>`;
-      el.querySelector('.dismiss').onclick = () => { el.remove(); stacked = Math.max(0, stacked - 1); };
-      document.body.appendChild(el);
-      setTimeout(() => el.remove(), 6000);
     }
   </script>
 </body>
