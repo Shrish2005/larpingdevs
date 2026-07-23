@@ -1,7 +1,7 @@
-import { ChatMessage, ToolCall } from '../ollamaClient';
+import { ChatMessage, ToolCall, TokenUsage } from '../ollamaClient';
 import { ToolDefinition } from '../tools';
 
-export { ChatMessage, ToolCall };
+export { ChatMessage, ToolCall, TokenUsage };
 
 export interface ProviderChatResult {
   content: string;
@@ -17,7 +17,12 @@ export interface ProviderChatResult {
  * "type" entry to models.config.json — nothing else in the extension changes.
  */
 export interface ChatProvider {
-  streamChat(model: string, messages: ChatMessage[], signal: AbortSignal): AsyncGenerator<string>;
+  /** The generator's final return value carries token usage for the call, when the provider reports it. */
+  streamChat(
+    model: string,
+    messages: ChatMessage[],
+    signal: AbortSignal
+  ): AsyncGenerator<string, TokenUsage | undefined, undefined>;
   chatWithTools(
     model: string,
     messages: ChatMessage[],

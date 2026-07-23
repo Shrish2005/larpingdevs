@@ -1,4 +1,8 @@
 import * as vscode from 'vscode';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+import { AgentMode, checkToolAllowed } from './agentGuards';
 
 export interface ToolDefinition {
   type: 'function';
@@ -96,9 +100,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: 'write_file',
       description:
-        'Create a brand-new file, or fully overwrite an existing one, with the given complete text content. ' +
-        'Always pass the complete intended file contents, not a partial diff. For fixing a bug in an existing ' +
-        'file, prefer edit_file instead — it is far more reliable for small, targeted changes.',
+        'Creates a new file, or fully replaces an existing file\'s contents, with the given complete text. ' +
+        'Always pass the complete intended file contents, not a partial diff. Prefer this only for brand-new ' +
+        'files or an intentional full rewrite — do not use it on an existing file just to make a small change; ' +
+        'use edit_file for that so you do not replace content unnecessarily. Paths are resolved relative to, ' +
+        'and restricted to, the open workspace root; a path that escapes it is rejected. In Agent mode this is ' +
+        'authorized for the requested workspace change and does not need another confirmation — call it ' +
+        'directly once you know the right content, do not ask first.',
       parameters: {
         type: 'object',
         properties: {
@@ -114,10 +122,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: 'edit_file',
       description:
-        'Make a targeted fix to an existing file by replacing one exact snippet of its current content with new ' +
-        'content, without rewriting the whole file. This is the preferred way to fix a bug: read_file first, copy ' +
-        'the exact broken lines (matching whitespace) as old_content, and provide the corrected replacement as ' +
-        'new_content. old_content must match exactly once in the file, or the edit is rejected.',
+        'Modifies an existing file by replacing one exact snippet of its current content with new content, ' +
+        'without rewriting the whole file. This is the preferred way to make any change to an existing file. ' +
+        'You must call read_file on the file first so old_content matches its real, current text exactly ' +
+        '(including whitespace/indentation) — old_content must match exactly once, or the edit is rejected and ' +
+        'you should read_file again and retry with a corrected snippet. Paths are resolved relative to, and ' +
+        'restricted to, the open workspace root; a path that escapes it is rejected. In Agent mode this is ' +
+        'authorized for the requested workspace change and does not need another confirmation — once you know ' +
+        'the exact change, call this tool directly instead of describing it or asking whether to proceed.',
       parameters: {
         type: 'object',
         properties: {
@@ -129,7 +141,34 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'quality_check',
+      description:
+        'Loopback-check code just written or edited before declaring a task done: catches unresolved merge ' +
+        'conflict markers, leftover debugger statements, unbalanced braces/parens, and (for TypeScript files, ' +
+        'when a tsconfig.json is present and tsc is installed) real type errors. Always call this after ' +
+        'write_file/edit_file and fix anything it reports before finishing. With no arguments it checks every ' +
+        'file written or edited so far this conversation.',
+      parameters: {
+        type: 'object',
+        properties: {
+          paths: {
+            type: 'string',
+            description:
+              'Comma-separated file paths to check, relative to the workspace root. Omit to check all files ' +
+              'written/edited so far in this conversation.',
+          },
+        },
+        required: [],
+      },
+    },
+  },
 ];
+
+/** Files touched by write_file/edit_file this conversation, so quality_check can default to "what I just changed". */
+const touchedFiles = new Set<string>();
 
 function workspaceRoot(): vscode.WorkspaceFolder {
   const folders = vscode.workspace.workspaceFolders;
@@ -139,10 +178,17 @@ function workspaceRoot(): vscode.WorkspaceFolder {
   return folders[0];
 }
 
+/** Resolves a tool-supplied relative path to a workspace URI, rejecting anything that escapes the workspace root (e.g. `../../etc/passwd`). */
 function resolveUri(relativePath: string): vscode.Uri {
   const root = workspaceRoot();
-  const normalized = relativePath.replace(/^\.?\/+/, '');
-  return vscode.Uri.joinPath(root.uri, normalized);
+  const normalized = relativePath.replace(/^\.?[\\/]+/, '');
+  const uri = vscode.Uri.joinPath(root.uri, normalized);
+  const rootFsPath = path.normalize(root.uri.fsPath);
+  const targetFsPath = path.normalize(uri.fsPath);
+  if (targetFsPath !== rootFsPath && !targetFsPath.startsWith(rootFsPath + path.sep)) {
+    throw new Error(`Path "${relativePath}" resolves outside the workspace and was rejected.`);
+  }
+  return uri;
 }
 
 async function listFiles(pattern?: string): Promise<string> {
@@ -313,6 +359,7 @@ async function writeFile(relativePath: string, content: string): Promise<string>
   }
 
   await saveFileContent(uri, content, existed);
+  touchedFiles.add(relativePath.replace(/^\.?\/+/, ''));
 
   const addedLines = content.split('\n').length;
   const removedLines = previous.split('\n').length;
@@ -336,7 +383,8 @@ async function saveFileContent(uri: vscode.Uri, content: string, existed: boolea
   await doc.save();
 }
 
-function countOccurrences(haystack: string, needle: string): number {
+/** Exported for unit testing — the edit_file exact-match/ambiguity contract that lets a model retry a rejected edit. */
+export function countOccurrences(haystack: string, needle: string): number {
   if (needle.length === 0) {
     return 0;
   }
@@ -380,18 +428,128 @@ async function editFile(relativePath: string, oldContent: string, newContent: st
   const lineNumber = current.slice(0, matchIndex).split('\n').length;
   const updated = current.slice(0, matchIndex) + newContent + current.slice(matchIndex + oldContent.length);
   await saveFileContent(uri, updated, true);
+  touchedFiles.add(relativePath.replace(/^\.?\/+/, ''));
 
   const oldLineCount = oldContent.split('\n').length;
   const newLineCount = newContent.split('\n').length;
   return `Edited "${relativePath}" at line ${lineNumber} (replaced ${oldLineCount} line(s) with ${newLineCount} line(s)).`;
 }
 
+const CODE_EXT_RE = /\.(ts|tsx|js|jsx|py|go|java|c|cpp|cs|rs)$/i;
+const BRACE_PAIRS: Array<[string, string]> = [
+  ['{', '}'],
+  ['(', ')'],
+  ['[', ']'],
+];
+
+/** Runs `tsc --noEmit` at the workspace root if a tsconfig.json is present, degrading gracefully if tsc isn't installed. */
+function runTypeScriptCheck(root: vscode.WorkspaceFolder): Promise<string | undefined> {
+  const tsconfigPath = path.join(root.uri.fsPath, 'tsconfig.json');
+  if (!fs.existsSync(tsconfigPath)) {
+    return Promise.resolve(undefined);
+  }
+  return new Promise((resolve) => {
+    cp.exec(
+      'npx --no-install tsc --noEmit -p .',
+      { cwd: root.uri.fsPath, timeout: 20_000, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const output = (stdout || stderr || '').trim();
+        if (!output) {
+          resolve(
+            err ? 'TypeScript check skipped (tsc not installed locally, or the check timed out).' : undefined
+          );
+          return;
+        }
+        const lines = output.split('\n').slice(0, 50);
+        resolve(`TypeScript check (tsc --noEmit):\n${lines.join('\n')}`);
+      }
+    );
+  });
+}
+
+/**
+ * Cheap, dependency-free loopback checks for code just written/edited: no
+ * network calls, no linter install required. Catches the failure modes most
+ * likely from an LLM-driven edit — a dangling merge marker, a debug
+ * statement left in, invalid JSON, or a brace count that doesn't balance —
+ * plus real type errors via tsc when the workspace has one configured.
+ */
+async function qualityCheck(pathsArg?: string): Promise<string> {
+  const root = workspaceRoot();
+  const explicit = !!(pathsArg && pathsArg.trim());
+  const targets = explicit
+    ? pathsArg!.split(',').map((p) => p.trim()).filter((p) => p.length > 0)
+    : [...touchedFiles];
+
+  if (targets.length === 0) {
+    return 'No files to check — pass paths explicitly, or write_file/edit_file a file first.';
+  }
+
+  const reports: string[] = [];
+  for (const relPath of targets) {
+    let text: string;
+    try {
+      text = await readFile(relPath);
+    } catch (err) {
+      reports.push(`${relPath}: could not read (${String(err instanceof Error ? err.message : err)})`);
+      continue;
+    }
+
+    const issues: string[] = [];
+    if (/^(<{7}|={7}|>{7})/m.test(text)) {
+      issues.push('unresolved merge conflict markers');
+    }
+    if (/\bdebugger\s*;/.test(text)) {
+      issues.push('leftover "debugger;" statement');
+    }
+    if (relPath.toLowerCase().endsWith('.json')) {
+      try {
+        JSON.parse(text);
+      } catch (err) {
+        issues.push(`invalid JSON (${String(err instanceof Error ? err.message : err)})`);
+      }
+    } else if (CODE_EXT_RE.test(relPath)) {
+      for (const [open, close] of BRACE_PAIRS) {
+        const opens = (text.match(new RegExp('\\' + open, 'g')) || []).length;
+        const closes = (text.match(new RegExp('\\' + close, 'g')) || []).length;
+        if (opens !== closes) {
+          issues.push(
+            `possibly unbalanced "${open}"/"${close}" (${opens} vs ${closes} — may be a false positive if one appears only in a string or comment)`
+          );
+        }
+      }
+    }
+    reports.push(issues.length > 0 ? `${relPath}: ${issues.join('; ')}` : `${relPath}: no issues found`);
+  }
+
+  const tsReport = await runTypeScriptCheck(root);
+  if (tsReport) {
+    reports.push(tsReport);
+  }
+  if (!explicit) {
+    touchedFiles.clear();
+  }
+  return reports.join('\n');
+}
+
 export interface ToolCallResult {
   summary: string;
 }
 
-/** Executes a tool call by name with pre-parsed JSON arguments, returning text to feed back to the model. */
-export async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
+/**
+ * Executes a tool call by name with pre-parsed JSON arguments, returning text to feed back to the
+ * model. `mode` is defense-in-depth: Ask mode's TOOL_DEFINITIONS never include write_file/edit_file
+ * in the first place, but a write call is rejected here too regardless of how it was reached.
+ */
+export async function executeTool(
+  name: string,
+  args: Record<string, unknown>,
+  mode: AgentMode = 'agent'
+): Promise<string> {
+  const allowed = checkToolAllowed(mode, name);
+  if (!allowed.allowed) {
+    return `Error running ${name}: ${allowed.reason}`;
+  }
   try {
     switch (name) {
       case 'list_files':
@@ -406,6 +564,8 @@ export async function executeTool(name: string, args: Record<string, unknown>): 
         return await writeFile(String(args.path ?? ''), String(args.content ?? ''));
       case 'edit_file':
         return await editFile(String(args.path ?? ''), String(args.old_content ?? ''), String(args.new_content ?? ''));
+      case 'quality_check':
+        return await qualityCheck(typeof args.paths === 'string' ? args.paths : undefined);
       default:
         return `Unknown tool "${name}".`;
     }

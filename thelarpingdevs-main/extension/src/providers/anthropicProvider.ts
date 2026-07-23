@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { ToolDefinition } from '../tools';
-import { ChatMessage, ChatProvider, ProviderChatResult, ToolCall, withStatusTimeout } from './types';
+import { ChatMessage, ChatProvider, ProviderChatResult, TokenUsage, ToolCall, withStatusTimeout } from './types';
 
 const MAX_TOKENS = 4096;
 
@@ -61,7 +61,11 @@ export class AnthropicProvider implements ChatProvider {
     this.client = new Anthropic({ apiKey });
   }
 
-  async *streamChat(model: string, messages: ChatMessage[], signal: AbortSignal): AsyncGenerator<string> {
+  async *streamChat(
+    model: string,
+    messages: ChatMessage[],
+    signal: AbortSignal
+  ): AsyncGenerator<string, TokenUsage | undefined, undefined> {
     const { system, messages: anthMessages } = toAnthropicRequest(messages);
     const stream = this.client.messages.stream(
       { model, max_tokens: MAX_TOKENS, system, messages: anthMessages },
@@ -72,6 +76,8 @@ export class AnthropicProvider implements ChatProvider {
         yield event.delta.text;
       }
     }
+    const final = await stream.finalMessage();
+    return { inputTokens: final.usage.input_tokens, outputTokens: final.usage.output_tokens };
   }
 
   async chatWithTools(

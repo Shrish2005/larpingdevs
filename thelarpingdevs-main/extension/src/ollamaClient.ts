@@ -13,19 +13,28 @@ export interface ChatMessage {
 interface OllamaChatChunk {
   message?: { role: string; content: string; tool_calls?: ToolCall[] };
   done: boolean;
+  /** Only present on the final chunk (done: true). Ollama's actual token counts for this call. */
+  prompt_eval_count?: number;
+  eval_count?: number;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
 }
 
 /**
  * Streams a chat completion from a local Ollama server, yielding content
  * deltas as they arrive. Ollama's /api/chat responds with newline-delimited
- * JSON (one object per line) when stream: true.
+ * JSON (one object per line) when stream: true. The generator's final return
+ * value carries Ollama's own token counts for the call, when it reported them.
  */
 export async function* streamChat(
   endpoint: string,
   model: string,
   messages: ChatMessage[],
   signal: AbortSignal
-): AsyncGenerator<string> {
+): AsyncGenerator<string, TokenUsage | undefined, undefined> {
   const response = await fetch(`${endpoint}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -62,7 +71,9 @@ export async function* streamChat(
           yield chunk.message.content;
         }
         if (chunk.done) {
-          return;
+          return chunk.prompt_eval_count !== undefined && chunk.eval_count !== undefined
+            ? { inputTokens: chunk.prompt_eval_count, outputTokens: chunk.eval_count }
+            : undefined;
         }
       }
     }
@@ -81,7 +92,7 @@ export async function chatWithTools(
   messages: ChatMessage[],
   tools: unknown[],
   signal: AbortSignal
-): Promise<{ content: string; tool_calls?: ToolCall[] }> {
+): Promise<{ content: string; tool_calls?: ToolCall[]; usage?: TokenUsage }> {
   const response = await fetch(`${endpoint}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -95,7 +106,11 @@ export async function chatWithTools(
   }
 
   const data = (await response.json()) as OllamaChatChunk;
-  return { content: data.message?.content ?? '', tool_calls: data.message?.tool_calls };
+  const usage =
+    data.prompt_eval_count !== undefined && data.eval_count !== undefined
+      ? { inputTokens: data.prompt_eval_count, outputTokens: data.eval_count }
+      : undefined;
+  return { content: data.message?.content ?? '', tool_calls: data.message?.tool_calls, usage };
 }
 
 export async function checkVersion(endpoint: string): Promise<string> {

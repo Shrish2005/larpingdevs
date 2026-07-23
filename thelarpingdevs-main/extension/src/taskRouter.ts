@@ -17,7 +17,11 @@ export interface RouteDecision {
   reason: string;
 }
 
-const CODE_SIGNAL_RE = /```|function \w|class \w|def \w|import |refactor|migrate|architecture|test suite/i;
+// Matches actual code shapes (a real function/class/def declaration, an import statement, a fenced
+// code block) rather than incidental English prose that happens to contain the word "function" or
+// "class" (e.g. "the function that renders X" is not code and should not count as a code signal).
+const CODE_SIGNAL_RE =
+  /```|\bfunction\s+\w+\s*\(|\bclass\s+\w+\s*[{:(]|\bdef\s+\w+\s*\(|\bimport\s+[\w{*'"]|\brefactor\b|\bmigrate\b|\barchitecture\b|\btest suite\b/i;
 const HARD_SIGNAL_RE =
   /across (the )?(codebase|repo|project)|entire (codebase|project)|large refactor|concurrency|race condition|security (audit|review)|performance (issue|regression)|comprehensive|deep dive|design (a|the) (system|architecture)/i;
 
@@ -92,4 +96,14 @@ export function chooseModel(models: ModelSpec[], routing: RoutingConfig, ctx: Ro
   }
 
   throw new Error(`No model is configured for role "${ctx.role}".`);
+}
+
+/**
+ * The cloud model auto-routing would have escalated to for this role, used
+ * as the "what would this have cost on the expensive model" baseline for
+ * savings tracking when a local model actually handles the request.
+ */
+export function cheapestCloudModel(models: ModelSpec[], role: Role): ModelSpec | undefined {
+  const candidates = modelsForRole(models, role).filter((m) => m.tier === 'cloud');
+  return [...candidates].sort((a, b) => a.costPerMInput - b.costPerMInput)[0];
 }

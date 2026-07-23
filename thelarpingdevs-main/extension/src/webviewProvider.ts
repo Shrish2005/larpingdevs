@@ -1,11 +1,18 @@
 import * as vscode from 'vscode';
-import { AUTO_MODEL_ID, RouteDecision, chooseModel } from './taskRouter';
+import { AUTO_MODEL_ID, RouteDecision, cheapestCloudModel, chooseModel } from './taskRouter';
 import { CostTracker } from './costTracker';
 import { ChatMessage, ToolCall } from './ollamaClient';
 import { buildProviders } from './providers/registry';
 import { ChatProvider } from './providers/types';
 import { loadModelsConfig, modelsForRole, ModelSpec, ModelsConfig, Role } from './router';
 import { TOOL_DEFINITIONS, executeTool } from './tools';
+import {
+  AgentRunStats,
+  classifyToolCall,
+  decideAgentStep,
+  formatCompletionSummary,
+  formatIterationLimitMessage,
+} from './agentGuards';
 
 const TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((t) => t.function.name));
 
@@ -56,22 +63,42 @@ function parseFallbackToolCalls(content: string): { calls: ToolCall[]; remainder
 const SYSTEM_PROMPTS: Record<Role, string> = {
   general:
     'You are a helpful assistant for bank staff. Answer clearly and concisely. ' +
-    'Do not fabricate figures, policies, or regulations; say when you are unsure.',
+    'Do not fabricate figures, policies, or regulations; say when you are unsure. ' +
+    'You have no tools in this mode: you cannot read, search, or edit any file, and nothing you say changes the ' +
+    'workspace. If the user asks you to change code, add/remove something from a file, or otherwise touch the ' +
+    'project, do not describe it as done — tell them plainly that this chat cannot make that change, and to ' +
+    'switch this tab to "Agent" mode (or use the Code tab) to actually do it.',
   code:
-    'You are a coding agent operating inside VS Code with direct access to the open workspace via tools: ' +
-    'list_files, read_file, search_code, search_definition, edit_file, and write_file. When asked to fix a bug, ' +
-    'do not guess — first call search_code with keywords from the error message, stack trace, or symptom (e.g. ' +
-    '"TypeError, handleSubmit, null pointer") to locate the relevant files. Once you spot a suspicious symbol ' +
-    'in those results, call search_definition on it to jump straight to where it is actually defined, then ' +
-    'read_file to see the exact current text around the bug before editing. To fix the bug, call edit_file with ' +
-    'the exact broken snippet as old_content (copied verbatim from read_file, matching whitespace) and the fix ' +
-    'as new_content — this is strongly preferred over write_file for existing files, since it changes only what ' +
-    'is broken. Only use write_file when creating a brand-new file or intentionally replacing an entire file. ' +
-    'Call exactly one tool at a time and wait for its result before deciding the next step. Keep edits minimal ' +
-    'and directly relevant to the request. After making changes, briefly summarize what you changed and why.',
+    'You are operating in Agent mode inside an existing repository, with direct access to the open workspace via ' +
+    'tools: list_files, read_file, search_code, search_definition, edit_file, write_file, and quality_check. The ' +
+    'user has already authorized normal workspace file changes needed to complete their request by selecting ' +
+    'Agent mode — do not ask permission again for an ordinary requested edit; only pause and ask when an action ' +
+    'is destructive, security-sensitive (credentials, secrets, dependency manifests), reaches outside the ' +
+    'workspace, or goes beyond what was actually requested.\n\n' +
+    'Required workflow for any change: (1) search for the implementation — call search_code with keywords from ' +
+    'the error message, symptom, or feature name (e.g. "TypeError, handleSubmit, null pointer") to locate the ' +
+    'relevant files, then search_definition on any suspicious symbol to jump to where it is actually defined; ' +
+    '(2) read_file the relevant file to see its exact current text; (3) determine the smallest safe edit; ' +
+    '(4) invoke edit_file with the exact broken snippet as old_content (copied verbatim, matching whitespace) ' +
+    'and the fix as new_content — prefer this over write_file for existing files since it touches only what is ' +
+    'broken, and use write_file only for a brand-new file or an intentional full rewrite; (5) call quality_check ' +
+    'right after — it is a loopback check for merge markers, leftover debug statements, unbalanced braces, and ' +
+    'real type errors — and fix anything it reports with another edit_file, checking again until it is clean; ' +
+    '(6) search_code again for any other reference to what you just changed that also needs updating; ' +
+    '(7) once nothing is left to change, finish with a summary of what you changed and why.\n\n' +
+    'Do not stop after describing a change — once you have identified the correct fix, invoke the tool. Do not ' +
+    'print a proposed tool call as text (e.g. writing "edit_file({...})" in your reply); actually call it through ' +
+    'the tool-calling interface. Do not ask "Would you like me to make the change?", "Should I modify the ' +
+    'file?", or "Let me know if you want me to proceed" for a normal requested edit — that permission was already ' +
+    'given. Call exactly one tool at a time and wait for its result before deciding the next step. Never say a ' +
+    'file was changed, removed, added, or fixed unless you have already called write_file or edit_file in this ' +
+    'same conversation and seen its result — describing a change in words is not the same as making it, and ' +
+    'claiming success without calling the tool is a serious failure. If you have not yet called a tool, you have ' +
+    'not changed anything.',
 };
 
 const MAX_AGENT_ITERATIONS = 12;
+const MAX_COMPLETION_NUDGES = 2;
 const MAX_TOOL_RESULT_CHARS = 4000;
 const SESSIONS_KEY = 'bankLocal.sessions';
 const MAX_STORED_SESSIONS = 100;
@@ -94,6 +121,9 @@ interface DisplayEvent {
   args?: Record<string, unknown>;
 }
 
+/** "ask" returns a single response and stops; "agent" loops with tools (writing files, running quality_check) until done. */
+export type SessionMode = 'ask' | 'agent';
+
 interface StoredSession {
   id: string;
   role: Role;
@@ -106,6 +136,8 @@ interface StoredSession {
   selectedModelId: string;
   /** Local tool-call/parse failures seen so far, used by the router to decide when to escalate to cloud. */
   localFailureCount: number;
+  /** Whether sending a prompt in this tab returns one answer ("ask") or runs the tool-using agent loop ("agent"). */
+  mode: SessionMode;
 }
 
 function makeSessionId(): string {
@@ -124,6 +156,7 @@ function createSession(role: Role): StoredSession {
     displayLog: [],
     selectedModelId: AUTO_MODEL_ID,
     localFailureCount: 0,
+    mode: role === 'code' ? 'agent' : 'ask',
   };
 }
 
@@ -221,6 +254,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       title: s.title,
       sending: this.abortControllers.has(s.id),
       selectedModelId: s.selectedModelId,
+      mode: s.mode,
     }));
     this.view?.webview.postMessage({ type: 'tabs', role, tabs, activeId: this.activeSessionId[role] });
   }
@@ -230,7 +264,12 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   }
 
   private postCost(): void {
-    this.view?.webview.postMessage({ type: 'cost', totalUsd: this.costTracker.total });
+    this.view?.webview.postMessage({
+      type: 'cost',
+      totalUsd: this.costTracker.total,
+      savedUsd: this.costTracker.saved,
+      localCallCount: this.costTracker.localCallCount,
+    });
   }
 
   private postSessionSnapshot(role: Role, session: StoredSession): void {
@@ -240,6 +279,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       sessionId: session.id,
       sending: this.abortControllers.has(session.id),
       selectedModelId: session.selectedModelId,
+      mode: session.mode,
       events: session.displayLog,
     });
   }
@@ -271,10 +311,13 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
           void this.postStatus();
           break;
         case 'send':
-          if (role === 'code') {
-            await this.handleAgentSend(this.getActiveSession('code'), message.prompt);
-          } else if (role === 'general') {
-            await this.handleSend(this.getActiveSession('general'), message.prompt);
+          if (role) {
+            const session = this.getActiveSession(role);
+            if (session.mode === 'agent') {
+              await this.handleAgentSend(session, message.prompt);
+            } else {
+              await this.handleSend(session, message.prompt);
+            }
           }
           break;
         case 'selectModel':
@@ -282,6 +325,15 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
             const target = this.findOpenSession(role, message.id);
             if (target) {
               target.selectedModelId = message.modelId;
+              this.postTabs(role);
+            }
+          }
+          break;
+        case 'setMode':
+          if (role && message.id && (message.mode === 'ask' || message.mode === 'agent')) {
+            const target = this.findOpenSession(role, message.id);
+            if (target) {
+              target.mode = message.mode;
               this.postTabs(role);
             }
           }
@@ -343,6 +395,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
                 target = stored;
                 target.selectedModelId ??= AUTO_MODEL_ID;
                 target.localFailureCount ??= 0;
+                target.mode ??= role === 'code' ? 'agent' : 'ask';
                 this.openSessions[role].push(target);
               }
             }
@@ -441,11 +494,23 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     return decision;
   }
 
-  private recordUsage(model: ModelSpec, usage?: { inputTokens: number; outputTokens: number }): void {
+  /**
+   * Records this call's usage against the right ledger: actual $ spent for a
+   * cloud model, or $ avoided (vs. the cloud tier auto-routing would
+   * otherwise have escalated to for this role) for a local model.
+   */
+  private recordUsage(role: Role, model: ModelSpec, usage?: { inputTokens: number; outputTokens: number }): void {
     if (!usage) {
       return;
     }
-    this.costTracker.record(model, usage.inputTokens, usage.outputTokens);
+    if (model.tier === 'cloud') {
+      this.costTracker.record(model, usage.inputTokens, usage.outputTokens);
+    } else {
+      const reference = cheapestCloudModel(this.config.models, role);
+      if (reference) {
+        this.costTracker.recordLocal(reference, usage.inputTokens, usage.outputTokens);
+      }
+    }
     this.postCost();
   }
 
@@ -455,6 +520,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     }
     await this.providersReady;
     const role = session.role;
+    session.localFailureCount = Math.max(0, session.localFailureCount - 1);
     const route = this.resolveRoute(session, prompt);
     if (!route) {
       return;
@@ -476,11 +542,16 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     this.postTabs(role);
 
     let fullResponse = '';
+    let usage: { inputTokens: number; outputTokens: number } | undefined;
     try {
-      for await (const delta of provider.streamChat(model.model, session.modelHistory, abortController.signal)) {
-        fullResponse += delta;
-        this.postEvent(role, session.id, { type: 'delta', text: delta });
+      const stream = provider.streamChat(model.model, session.modelHistory, abortController.signal);
+      let next = await stream.next();
+      while (!next.done) {
+        fullResponse += next.value;
+        this.postEvent(role, session.id, { type: 'delta', text: next.value });
+        next = await stream.next();
       }
+      usage = next.value;
     } catch (err) {
       this.abortControllers.delete(session.id);
       if (abortController.signal.aborted) {
@@ -508,6 +579,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.abortControllers.delete(session.id);
+    this.recordUsage(role, model, usage);
 
     session.modelHistory.push({ role: 'assistant', content: fullResponse });
     session.displayLog.push({ kind: 'assistant', text: fullResponse });
@@ -532,9 +604,14 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     await this.providersReady;
     const role = session.role;
     if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
-      this.postEvent(role, session.id, { type: 'error', text: 'Open a workspace folder before using the code agent.' });
+      this.postEvent(role, session.id, { type: 'error', text: 'Open a workspace folder before using agent mode.' });
       return;
     }
+    // Local tool-call failures decay by one each new message instead of accumulating forever — a
+    // couple of hiccups on one confusing prompt shouldn't permanently pin this chat to cloud-only
+    // routing. A genuinely broken local setup keeps failing every message and stays escalated;
+    // a one-off gets forgiven within a couple of messages.
+    session.localFailureCount = Math.max(0, session.localFailureCount - 1);
     const route = this.resolveRoute(session, prompt);
     if (!route) {
       return;
@@ -555,15 +632,39 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     this.abortControllers.set(session.id, abortController);
     this.postTabs(role);
 
+    let completionNudges = 0;
+    const stats: AgentRunStats = {
+      toolsInvoked: 0,
+      toolsSucceeded: 0,
+      filesRead: [],
+      filesChanged: [],
+      validationRun: false,
+      iterations: 0,
+      approvalState: 'none',
+      finalStatus: 'completed',
+    };
+
+    const finalizeWithSummary = async (status: 'completed' | 'partial' | 'failed' | 'awaiting_approval') => {
+      stats.finalStatus = status;
+      const summary = formatCompletionSummary(stats);
+      session.displayLog.push({ kind: 'agent-note', text: summary });
+      this.postEvent(role, session.id, { type: 'agent-note', text: summary });
+      this.postEvent(role, session.id, { type: 'done' });
+      this.abortControllers.delete(session.id);
+      this.postTabs(role);
+      await this.persistSession(session);
+    };
+
     try {
       for (let iteration = 0; iteration < MAX_AGENT_ITERATIONS; iteration++) {
+        stats.iterations = iteration + 1;
         const result = await provider.chatWithTools(
           model.model,
           session.modelHistory,
           TOOL_DEFINITIONS,
           abortController.signal
         );
-        this.recordUsage(model, result.usage);
+        this.recordUsage(role, model, result.usage);
 
         let toolCalls = result.tool_calls;
         let displayText = result.content;
@@ -578,17 +679,39 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
           }
         }
 
-        if (!toolCalls || toolCalls.length === 0) {
+        const madeFileChange = stats.filesChanged.length > 0;
+        const decision = decideAgentStep({
+          hasToolCalls: !!toolCalls && toolCalls.length > 0,
+          responseText: result.content,
+          madeFileChange,
+          completionNudges,
+          maxCompletionNudges: MAX_COMPLETION_NUDGES,
+          toolsInvokedSoFar: stats.toolsInvoked,
+        });
+
+        if (decision.action === 'nudge-continue') {
+          completionNudges += 1;
+          session.modelHistory.push({ role: 'assistant', content: result.content });
+          session.modelHistory.push({ role: 'user', content: decision.message });
+          const note = '⚠️ Model described/proposed a change without calling a tool — asking it to actually execute it.';
+          session.displayLog.push({ kind: 'agent-note', text: note });
+          this.postEvent(role, session.id, { type: 'agent-note', text: note });
+          continue;
+        }
+
+        if (decision.action === 'finalize') {
+          if (decision.warning) {
+            session.displayLog.push({ kind: 'agent-note', text: decision.warning });
+            this.postEvent(role, session.id, { type: 'agent-note', text: decision.warning });
+          }
           session.modelHistory.push({ role: 'assistant', content: result.content });
           session.displayLog.push({ kind: 'assistant', text: result.content });
           this.postEvent(role, session.id, { type: 'delta', text: result.content });
-          this.postEvent(role, session.id, { type: 'done' });
-          this.abortControllers.delete(session.id);
-          this.postTabs(role);
-          await this.persistSession(session);
+          await finalizeWithSummary(decision.status);
           return;
         }
 
+        // decision.action === 'execute-tools'
         session.modelHistory.push({ role: 'assistant', content: result.content, tool_calls: toolCalls });
         if (displayText.trim()) {
           session.displayLog.push({ kind: 'agent-note', text: displayText });
@@ -596,12 +719,43 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
         }
 
         let sawToolError = false;
-        for (const call of toolCalls) {
+        let pausedForApproval: string | undefined;
+        for (const call of toolCalls!) {
+          const approval = classifyToolCall(call.function.name, call.function.arguments);
+          if (approval.requiresApproval) {
+            stats.approvalState = 'pending';
+            pausedForApproval = approval.reason;
+            const note = `⏸ ${approval.reason} Reply to approve this specific change, or ask for something else.`;
+            session.displayLog.push({ kind: 'agent-note', text: note });
+            this.postEvent(role, session.id, { type: 'agent-note', text: note });
+            session.modelHistory.push({
+              role: 'tool',
+              content: `Not executed — requires explicit user approval: ${approval.reason}`,
+              tool_call_id: call.id ?? call.function.name,
+            });
+            break;
+          }
+
+          stats.toolsInvoked += 1;
           session.displayLog.push({ kind: 'tool-call', name: call.function.name, args: call.function.arguments });
           this.postEvent(role, session.id, { type: 'agent-tool-call', name: call.function.name, args: call.function.arguments });
-          const toolResult = await executeTool(call.function.name, call.function.arguments);
-          if (toolResult.startsWith('Error running') || toolResult.startsWith('Unknown tool')) {
+          const toolResult = await executeTool(call.function.name, call.function.arguments, 'agent');
+          const toolFailed = toolResult.startsWith('Error running') || toolResult.startsWith('Unknown tool');
+          if (toolFailed) {
             sawToolError = true;
+          } else {
+            stats.toolsSucceeded += 1;
+            const path = typeof call.function.arguments.path === 'string' ? call.function.arguments.path : undefined;
+            if (path && call.function.name === 'read_file' && !stats.filesRead.includes(path)) {
+              stats.filesRead.push(path);
+            } else if (path && (call.function.name === 'write_file' || call.function.name === 'edit_file') && !stats.filesChanged.includes(path)) {
+              stats.filesChanged.push(path);
+            } else if (call.function.name === 'quality_check') {
+              stats.validationRun = true;
+              stats.validationPassed = !/error|possibly unbalanced|unresolved merge|leftover "debugger|invalid json/i.test(
+                toolResult
+              );
+            }
           }
           const truncated =
             toolResult.length > MAX_TOOL_RESULT_CHARS
@@ -610,6 +764,11 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
           session.displayLog.push({ kind: 'tool-result', name: call.function.name, text: truncated });
           this.postEvent(role, session.id, { type: 'agent-tool-result', name: call.function.name, result: truncated });
           session.modelHistory.push({ role: 'tool', content: truncated, tool_call_id: call.id ?? call.function.name });
+        }
+
+        if (pausedForApproval) {
+          await finalizeWithSummary('awaiting_approval');
+          return;
         }
 
         if (sawToolError && model.tier === 'local') {
@@ -625,10 +784,11 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
         }
       }
 
-      const stoppedText = `Stopped after ${MAX_AGENT_ITERATIONS} tool-call rounds. Ask a follow-up to continue.`;
-      session.displayLog.push({ kind: 'agent-note', text: stoppedText });
-      this.postEvent(role, session.id, { type: 'agent-note', text: stoppedText });
-      this.postEvent(role, session.id, { type: 'done' });
+      const limit = formatIterationLimitMessage(MAX_AGENT_ITERATIONS, stats.filesChanged.length > 0);
+      session.displayLog.push({ kind: 'agent-note', text: limit.text });
+      this.postEvent(role, session.id, { type: 'agent-note', text: limit.text });
+      await finalizeWithSummary(limit.status);
+      return;
     } catch (err) {
       if (abortController.signal.aborted) {
         session.displayLog.push({ kind: 'agent-note', text: 'Stopped.' });
@@ -753,6 +913,29 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     padding: 2px 4px;
   }
   .cost-badge { font-size: 11px; opacity: 0.75; flex-shrink: 0; white-space: nowrap; }
+  .savings-badge { color: var(--vscode-charts-green, #3fb950); opacity: 0.9; margin-left: auto; }
+  .mode-toggle {
+    display: flex;
+    flex-shrink: 0;
+    border: 1px solid var(--vscode-panel-border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .mode-btn {
+    background: transparent;
+    color: var(--vscode-foreground);
+    opacity: 0.7;
+    border: none;
+    padding: 2px 8px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .mode-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.15)); }
+  .mode-btn.active {
+    opacity: 1;
+    background: var(--vscode-button-background);
+    color: var(--vscode-button-foreground);
+  }
   .session-panel {
     display: none;
     flex-direction: column;
@@ -803,8 +986,57 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   .msg { padding: 8px 10px; border-radius: 6px; font-size: 13px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
   .msg.user { background: var(--vscode-input-background); align-self: flex-end; max-width: 90%; }
   .msg.assistant { background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-panel-border); }
+  .msg.assistant, .msg.agent-note { white-space: normal; }
   .msg.error { background: rgba(248, 81, 73, 0.15); border: 1px solid #f85149; color: var(--vscode-errorForeground, #f85149); }
   .msg code { font-family: var(--vscode-editor-font-family); }
+  .inline-code {
+    font-family: var(--vscode-editor-font-family);
+    background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.15));
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-size: 12px;
+  }
+  .code-block {
+    margin: 6px 0;
+    border-radius: 6px;
+    overflow: hidden;
+    border: 1px solid var(--vscode-panel-border);
+    background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.1));
+  }
+  .code-block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 3px 8px;
+    border-bottom: 1px solid var(--vscode-panel-border);
+  }
+  .code-block-lang {
+    font-size: 10px;
+    opacity: 0.65;
+    font-family: var(--vscode-editor-font-family);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .code-copy-btn {
+    background: transparent;
+    color: var(--vscode-foreground);
+    opacity: 0.7;
+    border: none;
+    font-size: 10px;
+    cursor: pointer;
+    padding: 1px 6px;
+  }
+  .code-copy-btn:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.15)); }
+  .code-block pre {
+    margin: 0;
+    padding: 8px 10px;
+    overflow-x: auto;
+    font-family: var(--vscode-editor-font-family);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre;
+  }
+  .code-block pre code { font-family: inherit; }
   .apply-btn {
     margin-top: 6px;
     font-size: 11px;
@@ -862,6 +1094,10 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   <div class="tab-strip" id="tabStrip-general"></div>
   <div class="tab-strip" id="tabStrip-code" style="display:none"></div>
   <div class="toolbar">
+    <div class="mode-toggle" id="modeToggle" title="Ask: one response, no file changes. Agent: uses tools to read/write files and loops until done.">
+      <button class="mode-btn" id="modeAskBtn" data-mode="ask">Ask</button>
+      <button class="mode-btn" id="modeAgentBtn" data-mode="agent">Agent</button>
+    </div>
     <select id="modelSelect"></select>
     <button class="toolbar-btn" id="apiKeyBtn" title="Claude API key is stored in VS Code's encrypted secret storage — never in a file">Claude Key: …</button>
     <button class="toolbar-btn" id="apiKeyClearBtn" title="Clear stored Claude API key" style="display:none">✕</button>
@@ -875,7 +1111,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       <a id="refreshStatus">refresh</a>
     </div>
     <div class="status-row">
-      <span class="cost-badge" id="costBadge">Cloud spend this install: $0.0000</span>
+      <span class="cost-badge" id="costBadge">Cloud spend: $0.0000</span>
+      <span class="cost-badge savings-badge" id="savingsBadge" title="Estimated $ avoided by handling requests locally instead of on the cloud model auto-routing would have escalated to">Est. saved: $0.0000</span>
     </div>
   </div>
   <div class="route-note" id="routeNote-general" style="display:none"></div>
@@ -909,6 +1146,9 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const costBadge = document.getElementById('costBadge');
+  const savingsBadge = document.getElementById('savingsBadge');
+  const modeAskBtn = document.getElementById('modeAskBtn');
+  const modeAgentBtn = document.getElementById('modeAgentBtn');
   const modelSelect = document.getElementById('modelSelect');
   const apiKeyBtn = document.getElementById('apiKeyBtn');
   const apiKeyClearBtn = document.getElementById('apiKeyClearBtn');
@@ -941,6 +1181,24 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     vscode.postMessage({ type: 'selectModel', role: currentRole, id: active.id, modelId: modelSelect.value });
   });
 
+  function renderModeToggle() {
+    const active = activeTab();
+    const mode = active ? active.mode : 'ask';
+    modeAskBtn.classList.toggle('active', mode === 'ask');
+    modeAgentBtn.classList.toggle('active', mode === 'agent');
+  }
+
+  function setMode(mode) {
+    const active = activeTab();
+    if (!active || active.mode === mode) return;
+    active.mode = mode;
+    renderModeToggle();
+    vscode.postMessage({ type: 'setMode', role: currentRole, id: active.id, mode });
+  }
+
+  modeAskBtn.addEventListener('click', () => setMode('ask'));
+  modeAgentBtn.addEventListener('click', () => setMode('agent'));
+
   roleTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
       roleTabs.forEach((t) => t.classList.remove('active'));
@@ -953,6 +1211,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       routeNotes.general.style.display = 'none';
       routeNotes.code.style.display = 'none';
       renderModelSelect();
+      renderModeToggle();
       updateSendState();
       if (historyOpen) renderHistoryPanel();
     });
@@ -1067,10 +1326,77 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  function addMessage(role, kind, text) {
+  let codeBlockCounter = 0;
+  const codeBlockSource = {};
+
+  function escapeHtml(str) {
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function unescapeHtml(str) {
+    return str.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  }
+
+  function renderInline(escapedText) {
+    return escapedText
+      .replace(/\`([^\`\\n]+)\`/g, '<code class="inline-code">$1</code>')
+      .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
+      .replace(/\\n/g, '<br>');
+  }
+
+  // Renders model output (already-escaped for safety) as markdown: fenced code
+  // blocks become labeled, copyable <pre><code> panels; everything else gets
+  // light inline formatting (bold, inline code) instead of showing up as raw
+  // backticks and asterisks.
+  function renderMarkdown(raw) {
+    const escaped = escapeHtml(raw || '');
+    const codeBlockRe = /\`\`\`([a-zA-Z0-9_+-]*)\\n?([\\s\\S]*?)\`\`\`/g;
+    let lastIndex = 0;
+    let html = '';
+    let match;
+    while ((match = codeBlockRe.exec(escaped)) !== null) {
+      html += renderInline(escaped.slice(lastIndex, match.index));
+      const lang = match[1] || 'text';
+      const codeEscaped = match[2].replace(/\\n$/, '');
+      const id = 'cb' + (codeBlockCounter++);
+      codeBlockSource[id] = unescapeHtml(codeEscaped);
+      html +=
+        '<div class="code-block"><div class="code-block-head"><span class="code-block-lang">' +
+        lang +
+        '</span><button class="code-copy-btn" data-code-id="' +
+        id +
+        '">Copy</button></div><pre><code>' +
+        codeEscaped +
+        '</code></pre></div>';
+      lastIndex = codeBlockRe.lastIndex;
+    }
+    html += renderInline(escaped.slice(lastIndex));
+    return html;
+  }
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest ? e.target.closest('.code-copy-btn') : null;
+    if (!btn) return;
+    const code = codeBlockSource[btn.dataset.codeId];
+    if (code == null) return;
+    navigator.clipboard.writeText(code).then(
+      () => {
+        const original = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = original; }, 1200);
+      },
+      () => {}
+    );
+  });
+
+  function addMessage(role, kind, text, opts) {
     const el = document.createElement('div');
     el.className = 'msg ' + kind;
-    el.textContent = text;
+    if (opts && opts.markdown) {
+      el.innerHTML = renderMarkdown(text);
+    } else {
+      el.textContent = text;
+    }
     panels[role].appendChild(el);
     panels[role].scrollTop = panels[role].scrollHeight;
     return el;
@@ -1126,8 +1452,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     assistantText[role] = '';
     (events || []).forEach((ev) => {
       if (ev.kind === 'user') addMessage(role, 'user', ev.text || '');
-      else if (ev.kind === 'assistant') addMessage(role, 'assistant', ev.text || '');
-      else if (ev.kind === 'agent-note') addMessage(role, 'agent-note', ev.text || '');
+      else if (ev.kind === 'assistant') addMessage(role, 'assistant', ev.text || '', { markdown: true });
+      else if (ev.kind === 'agent-note') addMessage(role, 'agent-note', ev.text || '', { markdown: true });
       else if (ev.kind === 'tool-call') renderToolCall(role, ev.name, ev.args);
       else if (ev.kind === 'tool-result') addMessage(role, 'tool-result', ev.text || '');
       else if (ev.kind === 'error') addMessage(role, 'error', ev.text || '');
@@ -1152,7 +1478,9 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (msg.type === 'cost') {
-      costBadge.textContent = 'Cloud spend this install: $' + msg.totalUsd.toFixed(4);
+      costBadge.textContent = 'Cloud spend: $' + msg.totalUsd.toFixed(4);
+      const savedText = 'Est. saved: $' + msg.savedUsd.toFixed(4) + ' (' + msg.localCallCount + ' local call' + (msg.localCallCount === 1 ? '' : 's') + ')';
+      savingsBadge.textContent = savedText;
       return;
     }
     if (msg.type === 'model-options') {
@@ -1166,6 +1494,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       renderTabStrip(msg.role);
       if (msg.role === currentRole) {
         renderModelSelect();
+        renderModeToggle();
         updateSendState();
       }
       return;
@@ -1179,6 +1508,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       replaySnapshot(msg.role, msg.events);
       if (msg.role === currentRole) {
         renderModelSelect();
+        renderModeToggle();
         updateSendState();
       }
       return;
@@ -1198,15 +1528,15 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       }
     } else if (msg.type === 'delta') {
       if (!assistantBubble[msg.role]) {
-        assistantBubble[msg.role] = addMessage(msg.role, 'assistant', '');
+        assistantBubble[msg.role] = addMessage(msg.role, 'assistant', '', { markdown: true });
         assistantText[msg.role] = '';
       }
       assistantText[msg.role] += msg.text;
-      assistantBubble[msg.role].textContent = assistantText[msg.role];
+      assistantBubble[msg.role].innerHTML = renderMarkdown(assistantText[msg.role]);
       panels[msg.role].scrollTop = panels[msg.role].scrollHeight;
     } else if (msg.type === 'agent-note') {
       assistantBubble[msg.role] = null;
-      addMessage(msg.role, 'agent-note', msg.text);
+      addMessage(msg.role, 'agent-note', msg.text, { markdown: true });
     } else if (msg.type === 'agent-tool-call') {
       assistantBubble[msg.role] = null;
       renderToolCall(msg.role, msg.name, msg.args);
