@@ -1,0 +1,12 @@
+node_modules/
+out/
+dist/
+build/
+.terraform/
+*.tfstate
+*.tfstate.backup
+__pycache__/
+*.pyc
+.env
+.env.*
+*.log
