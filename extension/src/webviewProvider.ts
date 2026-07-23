@@ -10,6 +10,9 @@ import { buildPayload, applyContext, getMaxContextLines } from './context';
 
 const TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((t) => t.function.name));
 
+/** The panel only ever operates in the "code" role now — General was removed. */
+const ROLE: Role = 'code';
+
 /**
  * Small/local models often don't use Ollama's native tool_calls field and
  * instead just write the call as JSON text in their content (e.g. wrapped in
@@ -54,11 +57,14 @@ function parseFallbackToolCalls(content: string): { calls: ToolCall[]; remainder
   return { calls, remainder };
 }
 
-const SYSTEM_PROMPTS: Record<Role, string> = {
-  general:
+/** Ask never calls tools (plain Q&A); Agent runs the tool-using loop against the workspace. */
+type Mode = 'ask' | 'agent';
+
+const SYSTEM_PROMPTS: Record<Mode, string> = {
+  ask:
     'You are a helpful assistant for bank staff. Answer clearly and concisely. ' +
     'Do not fabricate figures, policies, or regulations; say when you are unsure.',
-  code:
+  agent:
     'You are a coding agent operating inside VS Code with direct access to the open workspace via 10 tools: ' +
     'list_files, read_file, search_code, edit_file, write_file, delete_file, run_command, run_tests, ask_planner, ' +
     'and mark_task_done. When asked to fix a bug, do not guess — first call search_code with keywords from the ' +
@@ -110,17 +116,19 @@ interface StoredSession {
   selectedModelId: string;
   /** Local tool-call/parse failures seen so far, used by the router to decide when to escalate to cloud. */
   localFailureCount: number;
+  /** Ask (plain chat) or Agent (tool-using loop). */
+  mode: Mode;
 }
 
 function makeSessionId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
-function createSession(role: Role): StoredSession {
+function createSession(): StoredSession {
   const now = Date.now();
   return {
     id: makeSessionId(),
-    role,
+    role: ROLE,
     title: 'New chat',
     createdAt: now,
     updatedAt: now,
@@ -128,13 +136,14 @@ function createSession(role: Role): StoredSession {
     displayLog: [],
     selectedModelId: AUTO_MODEL_ID,
     localFailureCount: 0,
+    mode: 'ask',
   };
 }
 
-function modelOptions(models: ModelSpec[], role: Role): Array<{ id: string; label: string; tier: string }> {
+function modelOptions(models: ModelSpec[]): Array<{ id: string; label: string; tier: string }> {
   return [
     { id: AUTO_MODEL_ID, label: 'Auto (cheapest that can do the job)', tier: 'auto' },
-    ...modelsForRole(models, role).map((m) => ({ id: m.id, label: m.label, tier: m.tier })),
+    ...modelsForRole(models, ROLE).map((m) => ({ id: m.id, label: m.label, tier: m.tier })),
   ];
 }
 
@@ -152,17 +161,16 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   private providers: Record<string, ChatProvider> = {};
   private readonly providersReady: Promise<void>;
   private readonly costTracker: CostTracker;
-  private openSessions: Record<Role, StoredSession[]>;
-  private activeSessionId: Record<Role, string>;
+  private openSessions: StoredSession[];
+  private activeSessionId: string;
   private abortControllers = new Map<string, AbortController>();
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.config = loadModelsConfig();
     this.costTracker = new CostTracker(context);
-    const general = createSession('general');
-    const code = createSession('code');
-    this.openSessions = { general: [general], code: [code] };
-    this.activeSessionId = { general: general.id, code: code.id };
+    const initial = createSession();
+    this.openSessions = [initial];
+    this.activeSessionId = initial.id;
     this.providersReady = this.reloadProviders();
 
     context.secrets.onDidChange((e) => {
@@ -176,18 +184,18 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     this.providers = await buildProviders(this.config, this.context);
   }
 
-  private findOpenSession(role: Role, id: string): StoredSession | undefined {
-    return this.openSessions[role].find((s) => s.id === id);
+  private findOpenSession(id: string): StoredSession | undefined {
+    return this.openSessions.find((s) => s.id === id);
   }
 
-  private getActiveSession(role: Role): StoredSession {
-    const found = this.findOpenSession(role, this.activeSessionId[role]);
+  private getActiveSession(): StoredSession {
+    const found = this.findOpenSession(this.activeSessionId);
     if (found) {
       return found;
     }
-    const fresh = createSession(role);
-    this.openSessions[role].push(fresh);
-    this.activeSessionId[role] = fresh.id;
+    const fresh = createSession();
+    this.openSessions.push(fresh);
+    this.activeSessionId = fresh.id;
     return fresh;
   }
 
@@ -208,48 +216,48 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       all.unshift(session);
     }
     await this.context.globalState.update(SESSIONS_KEY, all.slice(0, MAX_STORED_SESSIONS));
-    this.postHistoryList(session.role);
+    this.postHistoryList();
   }
 
-  private postHistoryList(role: Role): void {
+  private postHistoryList(): void {
     const sessions = this.getAllStoredSessions()
-      .filter((s) => s.role === role)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((s) => ({ id: s.id, title: s.title, updatedAt: s.updatedAt }));
-    this.view?.webview.postMessage({ type: 'history-list', role, sessions });
+    this.view?.webview.postMessage({ type: 'history-list', sessions });
   }
 
-  private postTabs(role: Role): void {
-    const tabs = this.openSessions[role].map((s) => ({
+  private postTabs(): void {
+    const tabs = this.openSessions.map((s) => ({
       id: s.id,
       title: s.title,
       sending: this.abortControllers.has(s.id),
       selectedModelId: s.selectedModelId,
+      mode: s.mode,
     }));
-    this.view?.webview.postMessage({ type: 'tabs', role, tabs, activeId: this.activeSessionId[role] });
+    this.view?.webview.postMessage({ type: 'tabs', tabs, activeId: this.activeSessionId });
   }
 
-  private postModelOptions(role: Role): void {
-    this.view?.webview.postMessage({ type: 'model-options', role, options: modelOptions(this.config.models, role) });
+  private postModelOptions(): void {
+    this.view?.webview.postMessage({ type: 'model-options', options: modelOptions(this.config.models) });
   }
 
   private postCost(): void {
     this.view?.webview.postMessage({ type: 'cost', totalUsd: this.costTracker.total });
   }
 
-  private postSessionSnapshot(role: Role, session: StoredSession): void {
+  private postSessionSnapshot(session: StoredSession): void {
     this.view?.webview.postMessage({
       type: 'session-snapshot',
-      role,
       sessionId: session.id,
       sending: this.abortControllers.has(session.id),
       selectedModelId: session.selectedModelId,
+      mode: session.mode,
       events: session.displayLog,
     });
   }
 
-  private postEvent(role: Role, sessionId: string, payload: Record<string, unknown>): void {
-    this.view?.webview.postMessage({ role, sessionId, ...payload });
+  private postEvent(sessionId: string, payload: Record<string, unknown>): void {
+    this.view?.webview.postMessage({ sessionId, ...payload });
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -258,7 +266,6 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = this.renderHtml();
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
-      const role = message.role as Role | undefined;
       switch (message.type) {
         case 'ready':
           // Render immediately from local state; provider status (which may
@@ -266,27 +273,36 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
           // in separately so a slow keyring or unreachable endpoint never
           // blocks the panel from showing tabs and the model picker.
           this.postCost();
-          (['general', 'code'] as Role[]).forEach((r) => {
-            this.postModelOptions(r);
-            this.postTabs(r);
-            this.postSessionSnapshot(r, this.getActiveSession(r));
-            this.postHistoryList(r);
-          });
+          this.postModelOptions();
+          this.postTabs();
+          this.postSessionSnapshot(this.getActiveSession());
+          this.postHistoryList();
           void this.postStatus();
           break;
-        case 'send':
-          if (role === 'code') {
-            await this.handleAgentSend(this.getActiveSession('code'), message.prompt);
-          } else if (role === 'general') {
-            await this.handleSend(this.getActiveSession('general'), message.prompt);
+        case 'send': {
+          const session = this.getActiveSession();
+          if (session.mode === 'agent') {
+            await this.handleAgentSend(session, message.prompt);
+          } else {
+            await this.handleSend(session, message.prompt);
           }
           break;
+        }
         case 'selectModel':
-          if (role && message.id && message.modelId) {
-            const target = this.findOpenSession(role, message.id);
+          if (message.id && message.modelId) {
+            const target = this.findOpenSession(message.id);
             if (target) {
               target.selectedModelId = message.modelId;
-              this.postTabs(role);
+              this.postTabs();
+            }
+          }
+          break;
+        case 'selectMode':
+          if (message.id && (message.mode === 'ask' || message.mode === 'agent')) {
+            const target = this.findOpenSession(message.id);
+            if (target) {
+              target.mode = message.mode;
+              this.postTabs();
             }
           }
           break;
@@ -301,68 +317,66 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
             this.abortControllers.get(message.sessionId)?.abort();
           }
           break;
-        case 'newTab':
-          if (role) {
-            const fresh = createSession(role);
-            this.openSessions[role].push(fresh);
-            this.activeSessionId[role] = fresh.id;
-            this.postTabs(role);
-            this.postSessionSnapshot(role, fresh);
-          }
+        case 'newTab': {
+          const fresh = createSession();
+          this.openSessions.push(fresh);
+          this.activeSessionId = fresh.id;
+          this.postTabs();
+          this.postSessionSnapshot(fresh);
           break;
+        }
         case 'switchTab':
-          if (role && message.id) {
-            const target = this.findOpenSession(role, message.id);
+          if (message.id) {
+            const target = this.findOpenSession(message.id);
             if (target) {
-              this.activeSessionId[role] = target.id;
-              this.postTabs(role);
-              this.postSessionSnapshot(role, target);
+              this.activeSessionId = target.id;
+              this.postTabs();
+              this.postSessionSnapshot(target);
             }
           }
           break;
         case 'closeTab':
-          if (role && message.id) {
+          if (message.id) {
             this.abortControllers.get(message.id)?.abort();
-            const closing = this.findOpenSession(role, message.id);
+            const closing = this.findOpenSession(message.id);
             if (closing) {
               await this.persistSession(closing);
             }
-            this.openSessions[role] = this.openSessions[role].filter((s) => s.id !== message.id);
-            if (this.openSessions[role].length === 0) {
-              this.openSessions[role].push(createSession(role));
+            this.openSessions = this.openSessions.filter((s) => s.id !== message.id);
+            if (this.openSessions.length === 0) {
+              this.openSessions.push(createSession());
             }
-            if (this.activeSessionId[role] === message.id) {
-              this.activeSessionId[role] = this.openSessions[role][this.openSessions[role].length - 1].id;
+            if (this.activeSessionId === message.id) {
+              this.activeSessionId = this.openSessions[this.openSessions.length - 1].id;
             }
-            this.postTabs(role);
-            this.postSessionSnapshot(role, this.getActiveSession(role));
+            this.postTabs();
+            this.postSessionSnapshot(this.getActiveSession());
           }
           break;
         case 'openHistorySession':
-          if (role && message.id) {
-            let target = this.findOpenSession(role, message.id);
+          if (message.id) {
+            let target = this.findOpenSession(message.id);
             if (!target) {
               const stored = this.getAllStoredSessions().find((s) => s.id === message.id);
               if (stored) {
                 target = stored;
                 target.selectedModelId ??= AUTO_MODEL_ID;
                 target.localFailureCount ??= 0;
-                this.openSessions[role].push(target);
+                target.mode ??= 'ask';
+                this.openSessions.push(target);
               }
             }
             if (target) {
-              this.activeSessionId[role] = target.id;
-              this.postTabs(role);
-              this.postSessionSnapshot(role, target);
+              this.activeSessionId = target.id;
+              this.postTabs();
+              this.postSessionSnapshot(target);
             }
           }
           break;
         case 'deleteHistorySession': {
           const all = this.getAllStoredSessions().filter((s) => s.id !== message.id);
           await this.context.globalState.update(SESSIONS_KEY, all);
-          if (role) {
-            this.postHistoryList(role);
-          }
+          this.postHistoryList();
           break;
         }
         case 'openApiKeyCommand':
@@ -426,7 +440,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
         recentLocalFailures: session.localFailureCount,
       });
     } catch (err) {
-      this.postEvent(session.role, session.id, {
+      this.postEvent(session.id, {
         type: 'error',
         text: String(err instanceof Error ? err.message : err),
       });
@@ -434,7 +448,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     }
     if (!this.providers[decision.model.provider]) {
       const isCloud = decision.model.tier === 'cloud';
-      this.postEvent(session.role, session.id, {
+      this.postEvent(session.id, {
         type: 'error',
         text: isCloud
           ? `"${decision.model.label}" needs a Claude API key. Run "Bank Local Models: Set Claude API Key" from the command palette, then try again.`
@@ -458,7 +472,6 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     await this.providersReady;
-    const role = session.role;
     const route = this.resolveRoute(session, prompt);
     if (!route) {
       return;
@@ -467,24 +480,24 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     const provider = this.providers[model.provider];
 
     if (session.modelHistory.length === 0) {
-      session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[role] });
+      session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[session.mode] });
     }
     const payload = buildPayload(prompt, getMaxContextLines());
     session.modelHistory.push({ role: 'user', content: applyContext(payload) });
     session.displayLog.push({ kind: 'user', text: prompt });
     this.setTitleIfNeeded(session, prompt);
-    this.postTabs(role);
-    this.postEvent(role, session.id, { type: 'start', routeReason: route.reason, modelLabel: model.label });
+    this.postTabs();
+    this.postEvent(session.id, { type: 'start', routeReason: route.reason, modelLabel: model.label });
 
     const abortController = new AbortController();
     this.abortControllers.set(session.id, abortController);
-    this.postTabs(role);
+    this.postTabs();
 
     let fullResponse = '';
     try {
       for await (const delta of provider.streamChat(model.model, session.modelHistory, abortController.signal)) {
         fullResponse += delta;
-        this.postEvent(role, session.id, { type: 'delta', text: delta });
+        this.postEvent(session.id, { type: 'delta', text: delta });
       }
     } catch (err) {
       this.abortControllers.delete(session.id);
@@ -494,8 +507,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
           session.displayLog.push({ kind: 'assistant', text: fullResponse });
         }
         session.displayLog.push({ kind: 'agent-note', text: 'Stopped.' });
-        this.postEvent(role, session.id, { type: 'agent-note', text: 'Stopped.' });
-        this.postEvent(role, session.id, { type: 'done' });
+        this.postEvent(session.id, { type: 'agent-note', text: 'Stopped.' });
+        this.postEvent(session.id, { type: 'done' });
       } else {
         if (model.tier === 'local') {
           session.localFailureCount += 1;
@@ -506,9 +519,9 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
             ? 'Make sure Ollama is running and the model has been pulled (see scripts/setup-local-models.sh).'
             : 'Check your Claude API key and network connection.');
         session.displayLog.push({ kind: 'error', text });
-        this.postEvent(role, session.id, { type: 'error', text });
+        this.postEvent(session.id, { type: 'error', text });
       }
-      this.postTabs(role);
+      this.postTabs();
       await this.persistSession(session);
       return;
     }
@@ -517,13 +530,13 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     session.modelHistory.push({ role: 'assistant', content: fullResponse });
     session.displayLog.push({ kind: 'assistant', text: fullResponse });
     const code = extractSoleCodeBlock(fullResponse);
-    this.postEvent(role, session.id, { type: 'done', code });
-    this.postTabs(role);
+    this.postEvent(session.id, { type: 'done', code });
+    this.postTabs();
     await this.persistSession(session);
   }
 
   /**
-   * Agentic loop for the Code role: repeatedly calls the model with tools
+   * Agentic loop: repeatedly calls the model with tools
    * (list_files/read_file/search_code/write_file), executing each requested
    * tool call and feeding the result back, until the model responds with
    * plain text and no further tool calls (or the iteration cap is hit).
@@ -535,9 +548,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     await this.providersReady;
-    const role = session.role;
     if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
-      this.postEvent(role, session.id, { type: 'error', text: 'Open a workspace folder before using the code agent.' });
+      this.postEvent(session.id, { type: 'error', text: 'Open a workspace folder before using the code agent.' });
       return;
     }
     const route = this.resolveRoute(session, prompt);
@@ -548,18 +560,18 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     let provider = this.providers[model.provider];
 
     if (session.modelHistory.length === 0) {
-      session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[role] });
+      session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[session.mode] });
     }
     const payload = buildPayload(prompt, getMaxContextLines());
     session.modelHistory.push({ role: 'user', content: applyContext(payload) });
     session.displayLog.push({ kind: 'user', text: prompt });
     this.setTitleIfNeeded(session, prompt);
-    this.postTabs(role);
-    this.postEvent(role, session.id, { type: 'start', routeReason: route.reason, modelLabel: model.label });
+    this.postTabs();
+    this.postEvent(session.id, { type: 'start', routeReason: route.reason, modelLabel: model.label });
 
     const abortController = new AbortController();
     this.abortControllers.set(session.id, abortController);
-    this.postTabs(role);
+    this.postTabs();
 
     try {
       for (let iteration = 0; iteration < MAX_AGENT_ITERATIONS; iteration++) {
@@ -587,10 +599,10 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
         if (!toolCalls || toolCalls.length === 0) {
           session.modelHistory.push({ role: 'assistant', content: result.content });
           session.displayLog.push({ kind: 'assistant', text: result.content });
-          this.postEvent(role, session.id, { type: 'delta', text: result.content });
-          this.postEvent(role, session.id, { type: 'done' });
+          this.postEvent(session.id, { type: 'delta', text: result.content });
+          this.postEvent(session.id, { type: 'done' });
           this.abortControllers.delete(session.id);
-          this.postTabs(role);
+          this.postTabs();
           await this.persistSession(session);
           return;
         }
@@ -598,19 +610,19 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
         session.modelHistory.push({ role: 'assistant', content: result.content, tool_calls: toolCalls });
         if (displayText.trim()) {
           session.displayLog.push({ kind: 'agent-note', text: displayText });
-          this.postEvent(role, session.id, { type: 'agent-note', text: displayText });
+          this.postEvent(session.id, { type: 'agent-note', text: displayText });
         }
 
         let sawToolError = false;
         let taskDoneSummary: string | undefined;
         for (const call of toolCalls) {
           session.displayLog.push({ kind: 'tool-call', name: call.function.name, args: call.function.arguments });
-          this.postEvent(role, session.id, { type: 'agent-tool-call', name: call.function.name, args: call.function.arguments });
+          this.postEvent(session.id, { type: 'agent-tool-call', name: call.function.name, args: call.function.arguments });
 
           let toolResult: string;
           if (call.function.name === 'ask_planner') {
             const reason = String(call.function.arguments.reason ?? '');
-            const cloudCandidates = modelsForRole(this.config.models, role)
+            const cloudCandidates = modelsForRole(this.config.models, ROLE)
               .filter((m) => m.tier === 'cloud' && this.providers[m.provider])
               .sort((a, b) => a.costPerMInput - b.costPerMInput);
             const target = cloudCandidates[0];
@@ -619,14 +631,14 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
               provider = this.providers[target.provider];
               const note = `Escalating to ${target.label}: ${reason}`;
               session.displayLog.push({ kind: 'agent-note', text: note });
-              this.postEvent(role, session.id, { type: 'agent-note', text: note });
+              this.postEvent(session.id, { type: 'agent-note', text: note });
               toolResult = `Escalated to ${target.label}. Continue the task using this model.`;
             } else if (target) {
               toolResult = `Already running on ${model.label}, the strongest available model. Continue with your best effort.`;
             } else {
               const note = 'ask_planner: no cloud model is available to escalate to (not configured, or no Claude API key set) — continuing locally.';
               session.displayLog.push({ kind: 'agent-note', text: note });
-              this.postEvent(role, session.id, { type: 'agent-note', text: note });
+              this.postEvent(session.id, { type: 'agent-note', text: note });
               toolResult = 'Escalation unavailable. Continue with your best effort on the current model.';
             }
           } else {
@@ -645,16 +657,16 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
               ? toolResult.slice(0, MAX_TOOL_RESULT_CHARS) + '\n… (truncated)'
               : toolResult;
           session.displayLog.push({ kind: 'tool-result', name: call.function.name, text: truncated });
-          this.postEvent(role, session.id, { type: 'agent-tool-result', name: call.function.name, result: truncated });
+          this.postEvent(session.id, { type: 'agent-tool-result', name: call.function.name, result: truncated });
           session.modelHistory.push({ role: 'tool', content: truncated, tool_call_id: call.id ?? call.function.name });
         }
 
         if (taskDoneSummary !== undefined) {
           session.displayLog.push({ kind: 'assistant', text: taskDoneSummary });
-          this.postEvent(role, session.id, { type: 'delta', text: taskDoneSummary });
-          this.postEvent(role, session.id, { type: 'done' });
+          this.postEvent(session.id, { type: 'delta', text: taskDoneSummary });
+          this.postEvent(session.id, { type: 'done' });
           this.abortControllers.delete(session.id);
-          this.postTabs(role);
+          this.postTabs();
           await this.persistSession(session);
           return;
         }
@@ -667,20 +679,20 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
             model = nextRoute.model;
             provider = this.providers[model.provider];
             session.displayLog.push({ kind: 'agent-note', text: `Escalating to ${model.label}: ${nextRoute.reason}` });
-            this.postEvent(role, session.id, { type: 'agent-note', text: `Escalating to ${model.label}: ${nextRoute.reason}` });
+            this.postEvent(session.id, { type: 'agent-note', text: `Escalating to ${model.label}: ${nextRoute.reason}` });
           }
         }
       }
 
       const stoppedText = `Stopped after ${MAX_AGENT_ITERATIONS} tool-call rounds. Ask a follow-up to continue.`;
       session.displayLog.push({ kind: 'agent-note', text: stoppedText });
-      this.postEvent(role, session.id, { type: 'agent-note', text: stoppedText });
-      this.postEvent(role, session.id, { type: 'done' });
+      this.postEvent(session.id, { type: 'agent-note', text: stoppedText });
+      this.postEvent(session.id, { type: 'done' });
     } catch (err) {
       if (abortController.signal.aborted) {
         session.displayLog.push({ kind: 'agent-note', text: 'Stopped.' });
-        this.postEvent(role, session.id, { type: 'agent-note', text: 'Stopped.' });
-        this.postEvent(role, session.id, { type: 'done' });
+        this.postEvent(session.id, { type: 'agent-note', text: 'Stopped.' });
+        this.postEvent(session.id, { type: 'done' });
       } else {
         if (model.tier === 'local') {
           session.localFailureCount += 1;
@@ -691,11 +703,11 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
             ? 'Make sure Ollama is running and the model has been pulled (see scripts/setup-local-models.sh).'
             : 'Check your Claude API key and network connection.');
         session.displayLog.push({ kind: 'error', text });
-        this.postEvent(role, session.id, { type: 'error', text });
+        this.postEvent(session.id, { type: 'error', text });
       }
     } finally {
       this.abortControllers.delete(session.id);
-      this.postTabs(role);
+      this.postTabs();
       await this.persistSession(session);
     }
   }
@@ -719,17 +731,6 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     height: 100vh;
     box-sizing: border-box;
   }
-  .tabs { display: flex; border-bottom: 1px solid var(--vscode-panel-border); }
-  .tab {
-    flex: 1;
-    padding: 8px;
-    text-align: center;
-    cursor: pointer;
-    font-size: 12px;
-    opacity: 0.7;
-    border-bottom: 2px solid transparent;
-  }
-  .tab.active { opacity: 1; border-bottom: 2px solid var(--vscode-focusBorder); font-weight: 600; }
   .tab-strip {
     display: flex;
     align-items: center;
@@ -789,6 +790,29 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   }
   .toolbar-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.15)); }
   .toolbar-btn.active { border-color: var(--vscode-focusBorder); }
+  .mode-toggle {
+    display: flex;
+    flex-shrink: 0;
+    border: 1px solid var(--vscode-panel-border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .mode-toggle button {
+    background: transparent;
+    color: var(--vscode-foreground);
+    border: none;
+    padding: 2px 8px;
+    font-size: 11px;
+    cursor: pointer;
+    opacity: 0.7;
+  }
+  .mode-toggle button + button { border-left: 1px solid var(--vscode-panel-border); }
+  .mode-toggle button.active {
+    opacity: 1;
+    font-weight: 600;
+    background: var(--vscode-list-activeSelectionBackground, rgba(128,128,128,0.15));
+  }
+  .mode-toggle button:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.15)); }
   #modelSelect {
     flex: 1;
     min-width: 0;
@@ -902,13 +926,12 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
 </style>
 </head>
 <body>
-  <div class="tabs">
-    <div class="tab active" data-role="general">General</div>
-    <div class="tab" data-role="code">Code</div>
-  </div>
-  <div class="tab-strip" id="tabStrip-general"></div>
-  <div class="tab-strip" id="tabStrip-code" style="display:none"></div>
+  <div class="tab-strip" id="tabStrip"></div>
   <div class="toolbar">
+    <div class="mode-toggle" id="modeToggle">
+      <button data-mode="ask" id="askModeBtn" title="Ask: plain Q&amp;A, no file edits">Ask</button>
+      <button data-mode="agent" id="agentModeBtn" title="Agent: uses tools to read/search/edit the workspace">Agent</button>
+    </div>
     <select id="modelSelect"></select>
     <button class="toolbar-btn" id="apiKeyBtn" title="Claude API key is stored in VS Code's encrypted secret storage — never in a file">Claude Key: …</button>
     <button class="toolbar-btn" id="apiKeyClearBtn" title="Clear stored Claude API key" style="display:none">✕</button>
@@ -925,10 +948,8 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       <span class="cost-badge" id="costBadge">Cloud spend this install: $0.0000</span>
     </div>
   </div>
-  <div class="route-note" id="routeNote-general" style="display:none"></div>
-  <div class="route-note" id="routeNote-code" style="display:none"></div>
-  <div class="messages" id="messages-general"></div>
-  <div class="messages" id="messages-code" style="display:none"></div>
+  <div class="route-note" id="routeNote" style="display:none"></div>
+  <div class="messages" id="messages"></div>
   <div class="input-row">
     <textarea id="input" placeholder="Ask the model…" rows="1"></textarea>
     <button class="send" id="sendBtn">Send</button>
@@ -937,19 +958,17 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
 
 <script>
   const vscode = acquireVsCodeApi();
-  let currentRole = 'general';
   let historyOpen = false;
-  const activeSessionId = { general: null, code: null };
-  const tabsByRole = { general: [], code: [] };
-  const historyByRole = { general: [], code: [] };
-  const modelOptionsByRole = { general: [], code: [] };
-  const assistantBubble = { general: null, code: null };
-  const assistantText = { general: '', code: '' };
+  let activeSessionId = null;
+  let tabs = [];
+  let history = [];
+  let modelOptionsList = [];
+  let assistantBubble = null;
+  let assistantText = '';
 
-  const roleTabs = document.querySelectorAll('.tab');
-  const panels = { general: document.getElementById('messages-general'), code: document.getElementById('messages-code') };
-  const routeNotes = { general: document.getElementById('routeNote-general'), code: document.getElementById('routeNote-code') };
-  const tabStrips = { general: document.getElementById('tabStrip-general'), code: document.getElementById('tabStrip-code') };
+  const panel = document.getElementById('messages');
+  const routeNote = document.getElementById('routeNote');
+  const tabStrip = document.getElementById('tabStrip');
   const input = document.getElementById('input');
   const sendBtn = document.getElementById('sendBtn');
   const stopBtn = document.getElementById('stopBtn');
@@ -961,18 +980,36 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   const apiKeyClearBtn = document.getElementById('apiKeyClearBtn');
   const historyBtn = document.getElementById('historyBtn');
   const sessionPanel = document.getElementById('sessionPanel');
+  const askModeBtn = document.getElementById('askModeBtn');
+  const agentModeBtn = document.getElementById('agentModeBtn');
 
   function activeTab() {
-    const tabs = tabsByRole[currentRole] || [];
-    return tabs.find((t) => t.id === activeSessionId[currentRole]);
+    return tabs.find((t) => t.id === activeSessionId);
   }
 
+  function renderModeToggle() {
+    const active = activeTab();
+    const mode = active ? active.mode : 'ask';
+    askModeBtn.classList.toggle('active', mode === 'ask');
+    agentModeBtn.classList.toggle('active', mode === 'agent');
+  }
+
+  function setMode(mode) {
+    const active = activeTab();
+    if (!active || active.mode === mode) return;
+    active.mode = mode;
+    renderModeToggle();
+    vscode.postMessage({ type: 'selectMode', id: active.id, mode });
+  }
+
+  askModeBtn.addEventListener('click', () => setMode('ask'));
+  agentModeBtn.addEventListener('click', () => setMode('agent'));
+
   function renderModelSelect() {
-    const options = modelOptionsByRole[currentRole] || [];
     const active = activeTab();
     const selected = active ? active.selectedModelId : 'auto';
     modelSelect.innerHTML = '';
-    options.forEach((opt) => {
+    modelOptionsList.forEach((opt) => {
       const el = document.createElement('option');
       el.value = opt.id;
       el.textContent = opt.tier === 'cloud' ? opt.label + ' $' : opt.label;
@@ -985,24 +1022,7 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     const active = activeTab();
     if (!active) return;
     active.selectedModelId = modelSelect.value;
-    vscode.postMessage({ type: 'selectModel', role: currentRole, id: active.id, modelId: modelSelect.value });
-  });
-
-  roleTabs.forEach((tab) => {
-    tab.addEventListener('click', () => {
-      roleTabs.forEach((t) => t.classList.remove('active'));
-      tab.classList.add('active');
-      currentRole = tab.dataset.role;
-      panels.general.style.display = currentRole === 'general' ? 'flex' : 'none';
-      panels.code.style.display = currentRole === 'code' ? 'flex' : 'none';
-      tabStrips.general.style.display = currentRole === 'general' ? 'flex' : 'none';
-      tabStrips.code.style.display = currentRole === 'code' ? 'flex' : 'none';
-      routeNotes.general.style.display = 'none';
-      routeNotes.code.style.display = 'none';
-      renderModelSelect();
-      updateSendState();
-      if (historyOpen) renderHistoryPanel();
-    });
+    vscode.postMessage({ type: 'selectModel', id: active.id, modelId: modelSelect.value });
   });
 
   function isActiveSessionSending() {
@@ -1017,12 +1037,11 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     stopBtn.style.display = busy ? 'inline-block' : 'none';
   }
 
-  function renderTabStrip(role) {
-    const strip = tabStrips[role];
-    strip.innerHTML = '';
-    (tabsByRole[role] || []).forEach((tab) => {
+  function renderTabStrip() {
+    tabStrip.innerHTML = '';
+    tabs.forEach((tab) => {
       const chip = document.createElement('div');
-      chip.className = 'session-tab' + (tab.id === activeSessionId[role] ? ' active' : '');
+      chip.className = 'session-tab' + (tab.id === activeSessionId ? ' active' : '');
       if (tab.sending) {
         const spinner = document.createElement('span');
         spinner.className = 'tab-spinner';
@@ -1038,21 +1057,21 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       close.title = 'Close tab';
       close.addEventListener('click', (e) => {
         e.stopPropagation();
-        vscode.postMessage({ type: 'closeTab', role, id: tab.id });
+        vscode.postMessage({ type: 'closeTab', id: tab.id });
       });
       chip.appendChild(close);
       chip.addEventListener('click', () => {
-        if (tab.id === activeSessionId[role]) return;
-        vscode.postMessage({ type: 'switchTab', role, id: tab.id });
+        if (tab.id === activeSessionId) return;
+        vscode.postMessage({ type: 'switchTab', id: tab.id });
       });
-      strip.appendChild(chip);
+      tabStrip.appendChild(chip);
     });
     const addBtn = document.createElement('button');
     addBtn.className = 'add-tab-btn';
     addBtn.textContent = '+';
     addBtn.title = 'New chat';
-    addBtn.addEventListener('click', () => vscode.postMessage({ type: 'newTab', role }));
-    strip.appendChild(addBtn);
+    addBtn.addEventListener('click', () => vscode.postMessage({ type: 'newTab' }));
+    tabStrip.appendChild(addBtn);
   }
 
   apiKeyBtn.addEventListener('click', () => vscode.postMessage({ type: 'openApiKeyCommand' }));
@@ -1076,15 +1095,14 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
 
   function renderHistoryPanel() {
     sessionPanel.innerHTML = '';
-    const sessions = historyByRole[currentRole] || [];
-    if (sessions.length === 0) {
+    if (history.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'session-empty';
       empty.textContent = 'No saved sessions yet.';
       sessionPanel.appendChild(empty);
       return;
     }
-    sessions.forEach((s) => {
+    history.forEach((s) => {
       const row = document.createElement('div');
       row.className = 'session-row';
       const title = document.createElement('span');
@@ -1099,13 +1117,13 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       del.title = 'Delete session';
       del.addEventListener('click', (e) => {
         e.stopPropagation();
-        vscode.postMessage({ type: 'deleteHistorySession', role: currentRole, id: s.id });
+        vscode.postMessage({ type: 'deleteHistorySession', id: s.id });
       });
       row.appendChild(title);
       row.appendChild(time);
       row.appendChild(del);
       row.addEventListener('click', () => {
-        vscode.postMessage({ type: 'openHistorySession', role: currentRole, id: s.id });
+        vscode.postMessage({ type: 'openHistorySession', id: s.id });
         historyOpen = false;
         historyBtn.classList.remove('active');
         sessionPanel.classList.remove('open');
@@ -1114,17 +1132,17 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  function addMessage(role, kind, text) {
+  function addMessage(kind, text) {
     const el = document.createElement('div');
     el.className = 'msg ' + kind;
     el.textContent = text;
-    panels[role].appendChild(el);
-    panels[role].scrollTop = panels[role].scrollHeight;
+    panel.appendChild(el);
+    panel.scrollTop = panel.scrollHeight;
     return el;
   }
 
-  function renderToolCall(role, name, args) {
-    const el = addMessage(role, 'tool-call', '');
+  function renderToolCall(name, args) {
+    const el = addMessage('tool-call', '');
     const label = document.createElement('span');
     label.className = 'tool-label';
     label.textContent = '▶ ' + name;
@@ -1139,15 +1157,15 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
   function send() {
     const text = input.value.trim();
     if (!text || isActiveSessionSending()) return;
-    addMessage(currentRole, 'user', text);
+    addMessage('user', text);
     input.value = '';
     autoResize();
-    vscode.postMessage({ type: 'send', role: currentRole, prompt: text });
+    vscode.postMessage({ type: 'send', prompt: text });
   }
 
   sendBtn.addEventListener('click', send);
   stopBtn.addEventListener('click', () =>
-    vscode.postMessage({ type: 'stop', role: currentRole, sessionId: activeSessionId[currentRole] })
+    vscode.postMessage({ type: 'stop', sessionId: activeSessionId })
   );
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1167,17 +1185,17 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
     vscode.postMessage({ type: 'checkStatus' });
   });
 
-  function replaySnapshot(role, events) {
-    panels[role].innerHTML = '';
-    assistantBubble[role] = null;
-    assistantText[role] = '';
+  function replaySnapshot(events) {
+    panel.innerHTML = '';
+    assistantBubble = null;
+    assistantText = '';
     (events || []).forEach((ev) => {
-      if (ev.kind === 'user') addMessage(role, 'user', ev.text || '');
-      else if (ev.kind === 'assistant') addMessage(role, 'assistant', ev.text || '');
-      else if (ev.kind === 'agent-note') addMessage(role, 'agent-note', ev.text || '');
-      else if (ev.kind === 'tool-call') renderToolCall(role, ev.name, ev.args);
-      else if (ev.kind === 'tool-result') addMessage(role, 'tool-result', ev.text || '');
-      else if (ev.kind === 'error') addMessage(role, 'error', ev.text || '');
+      if (ev.kind === 'user') addMessage('user', ev.text || '');
+      else if (ev.kind === 'assistant') addMessage('assistant', ev.text || '');
+      else if (ev.kind === 'agent-note') addMessage('agent-note', ev.text || '');
+      else if (ev.kind === 'tool-call') renderToolCall(ev.name, ev.args);
+      else if (ev.kind === 'tool-result') addMessage('tool-result', ev.text || '');
+      else if (ev.kind === 'error') addMessage('error', ev.text || '');
     });
   }
 
@@ -1203,80 +1221,78 @@ export class BankLocalViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (msg.type === 'model-options') {
-      modelOptionsByRole[msg.role] = msg.options;
-      if (msg.role === currentRole) renderModelSelect();
+      modelOptionsList = msg.options;
+      renderModelSelect();
       return;
     }
     if (msg.type === 'tabs') {
-      tabsByRole[msg.role] = msg.tabs;
-      activeSessionId[msg.role] = msg.activeId;
-      renderTabStrip(msg.role);
-      if (msg.role === currentRole) {
-        renderModelSelect();
-        updateSendState();
-      }
+      tabs = msg.tabs;
+      activeSessionId = msg.activeId;
+      renderTabStrip();
+      renderModelSelect();
+      renderModeToggle();
+      updateSendState();
       return;
     }
     if (msg.type === 'history-list') {
-      historyByRole[msg.role] = msg.sessions;
-      if (historyOpen && msg.role === currentRole) renderHistoryPanel();
+      history = msg.sessions;
+      if (historyOpen) renderHistoryPanel();
       return;
     }
     if (msg.type === 'session-snapshot') {
-      replaySnapshot(msg.role, msg.events);
-      if (msg.role === currentRole) {
-        renderModelSelect();
-        updateSendState();
-      }
+      replaySnapshot(msg.events);
+      renderModelSelect();
+      renderModeToggle();
+      updateSendState();
       return;
     }
-    // Per-session streaming events: only render into the panel if this event
-    // belongs to the tab currently shown for its role — otherwise it's
-    // processing in the background and only the tab spinner reflects it.
-    if (msg.sessionId && msg.sessionId !== activeSessionId[msg.role]) {
+    // Per-session streaming events: only render if this event belongs to the
+    // currently active tab — otherwise it's processing in the background and
+    // only the tab spinner reflects it.
+    if (msg.sessionId && msg.sessionId !== activeSessionId) {
       return;
     }
     if (msg.type === 'start') {
-      assistantBubble[msg.role] = null;
-      assistantText[msg.role] = '';
+      assistantBubble = null;
+      assistantText = '';
       if (msg.routeReason) {
-        routeNotes[msg.role].textContent = (msg.modelLabel || '') + ' — ' + msg.routeReason;
-        routeNotes[msg.role].style.display = 'block';
+        routeNote.textContent = (msg.modelLabel || '') + ' — ' + msg.routeReason;
+        routeNote.style.display = 'block';
       }
     } else if (msg.type === 'delta') {
-      if (!assistantBubble[msg.role]) {
-        assistantBubble[msg.role] = addMessage(msg.role, 'assistant', '');
-        assistantText[msg.role] = '';
+      if (!assistantBubble) {
+        assistantBubble = addMessage('assistant', '');
+        assistantText = '';
       }
-      assistantText[msg.role] += msg.text;
-      assistantBubble[msg.role].textContent = assistantText[msg.role];
-      panels[msg.role].scrollTop = panels[msg.role].scrollHeight;
+      assistantText += msg.text;
+      assistantBubble.textContent = assistantText;
+      panel.scrollTop = panel.scrollHeight;
     } else if (msg.type === 'agent-note') {
-      assistantBubble[msg.role] = null;
-      addMessage(msg.role, 'agent-note', msg.text);
+      assistantBubble = null;
+      addMessage('agent-note', msg.text);
     } else if (msg.type === 'agent-tool-call') {
-      assistantBubble[msg.role] = null;
-      renderToolCall(msg.role, msg.name, msg.args);
+      assistantBubble = null;
+      renderToolCall(msg.name, msg.args);
     } else if (msg.type === 'agent-tool-result') {
-      addMessage(msg.role, 'tool-result', msg.result);
+      addMessage('tool-result', msg.result);
     } else if (msg.type === 'done') {
       if (msg.code) {
         const btn = document.createElement('button');
         btn.className = 'apply-btn';
         btn.textContent = 'Apply to active editor';
         btn.addEventListener('click', () => vscode.postMessage({ type: 'apply', code: msg.code }));
-        panels[msg.role].lastElementChild.appendChild(document.createElement('br'));
-        panels[msg.role].lastElementChild.appendChild(btn);
+        panel.lastElementChild.appendChild(document.createElement('br'));
+        panel.lastElementChild.appendChild(btn);
       }
     } else if (msg.type === 'error') {
-      addMessage(msg.role, 'error', msg.text);
+      addMessage('error', msg.text);
       if (/Claude API key/.test(msg.text || '')) {
         const btn = document.createElement('button');
         btn.className = 'apply-btn';
         btn.textContent = 'Set Claude API key…';
         btn.addEventListener('click', () => vscode.postMessage({ type: 'openApiKeyCommand' }));
-        panels[msg.role].lastElementChild.appendChild(document.createElement('br'));
-        panels[msg.role].lastElementChild.appendChild(btn);
+        panel.lastElementChild.appendChild(document.createElement('br'));
+        panel.lastElementChild.appendChild(btn);
       }
     }
   });
