@@ -7,7 +7,10 @@
   "engines": {
     "vscode": "^1.93.0"
   },
-  "categories": ["Chat", "Machine Learning"],
+  "categories": [
+    "Chat",
+    "Machine Learning"
+  ],
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
@@ -53,6 +56,14 @@
       {
         "command": "bankLocal.applyCodeBlock",
         "title": "Bank Local Models: Apply Code Block to Active Editor"
+      },
+      {
+        "command": "bankLocal.setAnthropicApiKey",
+        "title": "Bank Local Models: Set Claude API Key"
+      },
+      {
+        "command": "bankLocal.clearAnthropicApiKey",
+        "title": "Bank Local Models: Clear Claude API Key"
       }
     ]
   },
@@ -61,8 +72,11 @@
     "watch": "tsc -watch -p ./"
   },
   "devDependencies": {
-    "@types/vscode": "^1.93.0",
     "@types/node": "^20.0.0",
+    "@types/vscode": "^1.93.0",
     "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.114.0"
   }
 }
