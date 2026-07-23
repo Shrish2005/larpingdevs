@@ -35,18 +35,68 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BankLocalViewProvider = void 0;
 const vscode = __importStar(require("vscode"));
+const taskRouter_1 = require("./taskRouter");
+const costTracker_1 = require("./costTracker");
+const registry_1 = require("./providers/registry");
 const router_1 = require("./router");
-const ollamaClient_1 = require("./ollamaClient");
 const tools_1 = require("./tools");
+const TOOL_NAMES = new Set(tools_1.TOOL_DEFINITIONS.map((t) => t.function.name));
+/**
+ * Small/local models often don't use Ollama's native tool_calls field and
+ * instead just write the call as JSON text in their content (e.g. wrapped in
+ * a ```json fence, or bare). This recovers a usable ToolCall from that text
+ * so the agent loop still executes it, instead of treating the raw JSON as
+ * the model's final answer.
+ */
+function parseFallbackToolCalls(content) {
+    const fenceMatch = content.match(/```(?:json)?\s*([\s\S]*?)```/);
+    const jsonText = fenceMatch ? fenceMatch[1].trim() : undefined;
+    const braceStart = content.indexOf('{');
+    const braceEnd = content.lastIndexOf('}');
+    const bareText = braceStart !== -1 && braceEnd > braceStart ? content.slice(braceStart, braceEnd + 1) : undefined;
+    const candidate = jsonText ?? bareText;
+    if (!candidate) {
+        return undefined;
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(candidate);
+    }
+    catch {
+        return undefined;
+    }
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const calls = [];
+    for (const item of items) {
+        if (item && typeof item === 'object') {
+            const obj = item;
+            const name = typeof obj.name === 'string' ? obj.name : typeof obj.tool === 'string' ? obj.tool : undefined;
+            const args = (obj.arguments ?? obj.parameters ?? {});
+            if (name && TOOL_NAMES.has(name)) {
+                calls.push({ function: { name, arguments: args } });
+            }
+        }
+    }
+    if (calls.length === 0) {
+        return undefined;
+    }
+    const remainder = (fenceMatch ? content.replace(fenceMatch[0], '') : content.replace(candidate, '')).trim();
+    return { calls, remainder };
+}
 const SYSTEM_PROMPTS = {
     general: 'You are a helpful assistant for bank staff. Answer clearly and concisely. ' +
         'Do not fabricate figures, policies, or regulations; say when you are unsure.',
     code: 'You are a coding agent operating inside VS Code with direct access to the open workspace via tools: ' +
-        'list_files, read_file, search_code, and write_file. Investigate the codebase with list_files/read_file/' +
-        'search_code before making changes so edits match existing conventions. When asked to make a change, ' +
-        'use write_file to apply it directly rather than only describing it — always pass the complete new file ' +
-        'contents to write_file, not a diff. Keep edits minimal and directly relevant to the request. After making ' +
-        'changes, briefly summarize what you changed and why.',
+        'list_files, read_file, search_code, search_definition, edit_file, and write_file. When asked to fix a bug, ' +
+        'do not guess — first call search_code with keywords from the error message, stack trace, or symptom (e.g. ' +
+        '"TypeError, handleSubmit, null pointer") to locate the relevant files. Once you spot a suspicious symbol ' +
+        'in those results, call search_definition on it to jump straight to where it is actually defined, then ' +
+        'read_file to see the exact current text around the bug before editing. To fix the bug, call edit_file with ' +
+        'the exact broken snippet as old_content (copied verbatim from read_file, matching whitespace) and the fix ' +
+        'as new_content — this is strongly preferred over write_file for existing files, since it changes only what ' +
+        'is broken. Only use write_file when creating a brand-new file or intentionally replacing an entire file. ' +
+        'Call exactly one tool at a time and wait for its result before deciding the next step. Keep edits minimal ' +
+        'and directly relevant to the request. After making changes, briefly summarize what you changed and why.',
 };
 const MAX_AGENT_ITERATIONS = 12;
 const MAX_TOOL_RESULT_CHARS = 4000;
@@ -66,7 +116,23 @@ function makeSessionId() {
 }
 function createSession(role) {
     const now = Date.now();
-    return { id: makeSessionId(), role, title: 'New chat', createdAt: now, updatedAt: now, modelHistory: [], displayLog: [] };
+    return {
+        id: makeSessionId(),
+        role,
+        title: 'New chat',
+        createdAt: now,
+        updatedAt: now,
+        modelHistory: [],
+        displayLog: [],
+        selectedModelId: taskRouter_1.AUTO_MODEL_ID,
+        localFailureCount: 0,
+    };
+}
+function modelOptions(models, role) {
+    return [
+        { id: taskRouter_1.AUTO_MODEL_ID, label: 'Auto (cheapest that can do the job)', tier: 'auto' },
+        ...(0, router_1.modelsForRole)(models, role).map((m) => ({ id: m.id, label: m.label, tier: m.tier })),
+    ];
 }
 /**
  * Sessions are tabs: each has its own id, message log, and abort controller,
@@ -79,16 +145,29 @@ class BankLocalViewProvider {
     static viewType = 'bankLocal.panel';
     view;
     config;
+    providers = {};
+    providersReady;
+    costTracker;
     openSessions;
     activeSessionId;
     abortControllers = new Map();
     constructor(context) {
         this.context = context;
         this.config = (0, router_1.loadModelsConfig)();
+        this.costTracker = new costTracker_1.CostTracker(context);
         const general = createSession('general');
         const code = createSession('code');
         this.openSessions = { general: [general], code: [code] };
         this.activeSessionId = { general: general.id, code: code.id };
+        this.providersReady = this.reloadProviders();
+        context.secrets.onDidChange((e) => {
+            if (e.key.startsWith('bankLocal.')) {
+                void this.reloadProviders().then(() => this.postStatus());
+            }
+        });
+    }
+    async reloadProviders() {
+        this.providers = await (0, registry_1.buildProviders)(this.config, this.context);
     }
     findOpenSession(role, id) {
         return this.openSessions[role].find((s) => s.id === id);
@@ -134,8 +213,15 @@ class BankLocalViewProvider {
             id: s.id,
             title: s.title,
             sending: this.abortControllers.has(s.id),
+            selectedModelId: s.selectedModelId,
         }));
         this.view?.webview.postMessage({ type: 'tabs', role, tabs, activeId: this.activeSessionId[role] });
+    }
+    postModelOptions(role) {
+        this.view?.webview.postMessage({ type: 'model-options', role, options: modelOptions(this.config.models, role) });
+    }
+    postCost() {
+        this.view?.webview.postMessage({ type: 'cost', totalUsd: this.costTracker.total });
     }
     postSessionSnapshot(role, session) {
         this.view?.webview.postMessage({
@@ -143,6 +229,7 @@ class BankLocalViewProvider {
             role,
             sessionId: session.id,
             sending: this.abortControllers.has(session.id),
+            selectedModelId: session.selectedModelId,
             events: session.displayLog,
         });
     }
@@ -157,12 +244,18 @@ class BankLocalViewProvider {
             const role = message.role;
             switch (message.type) {
                 case 'ready':
-                    this.postStatus();
+                    // Render immediately from local state; provider status (which may
+                    // touch network/secret-storage, both bounded but not instant) fills
+                    // in separately so a slow keyring or unreachable endpoint never
+                    // blocks the panel from showing tabs and the model picker.
+                    this.postCost();
                     ['general', 'code'].forEach((r) => {
+                        this.postModelOptions(r);
                         this.postTabs(r);
                         this.postSessionSnapshot(r, this.getActiveSession(r));
                         this.postHistoryList(r);
                     });
+                    void this.postStatus();
                     break;
                 case 'send':
                     if (role === 'code') {
@@ -170,6 +263,15 @@ class BankLocalViewProvider {
                     }
                     else if (role === 'general') {
                         await this.handleSend(this.getActiveSession('general'), message.prompt);
+                    }
+                    break;
+                case 'selectModel':
+                    if (role && message.id && message.modelId) {
+                        const target = this.findOpenSession(role, message.id);
+                        if (target) {
+                            target.selectedModelId = message.modelId;
+                            this.postTabs(role);
+                        }
                     }
                     break;
                 case 'checkStatus':
@@ -227,6 +329,8 @@ class BankLocalViewProvider {
                             const stored = this.getAllStoredSessions().find((s) => s.id === message.id);
                             if (stored) {
                                 target = stored;
+                                target.selectedModelId ??= taskRouter_1.AUTO_MODEL_ID;
+                                target.localFailureCount ??= 0;
                                 this.openSessions[role].push(target);
                             }
                         }
@@ -245,23 +349,32 @@ class BankLocalViewProvider {
                     }
                     break;
                 }
+                case 'openApiKeyCommand':
+                    await vscode.commands.executeCommand('bankLocal.setAnthropicApiKey');
+                    // Don't rely solely on secrets.onDidChange firing (unreliable on
+                    // hosts without a working OS keyring) — refresh immediately so a
+                    // freshly-set key is usable on the very next send.
+                    await this.reloadProviders();
+                    await this.postStatus();
+                    break;
+                case 'clearApiKeyCommand':
+                    await vscode.commands.executeCommand('bankLocal.clearAnthropicApiKey');
+                    await this.reloadProviders();
+                    await this.postStatus();
+                    break;
             }
         });
     }
     async postStatus() {
-        try {
-            const version = await (0, ollamaClient_1.checkVersion)(this.config.endpoint);
-            const roles = Object.entries(this.config.roles).map(([name, cfg]) => ({ name, model: cfg.model }));
-            this.view?.webview.postMessage({ type: 'status', ok: true, version, endpoint: this.config.endpoint, roles });
-        }
-        catch (err) {
-            this.view?.webview.postMessage({
-                type: 'status',
-                ok: false,
-                error: String(err instanceof Error ? err.message : err),
-                endpoint: this.config.endpoint,
-            });
-        }
+        await this.providersReady;
+        const results = await Promise.all(Object.entries(this.providers).map(async ([name, provider]) => ({ name, ...(await provider.checkStatus()) })));
+        const configuredCloudProviders = Object.entries(this.config.providers).filter(([, p]) => p.type === 'anthropic');
+        const missingCloud = configuredCloudProviders.filter(([name]) => !this.providers[name]);
+        this.view?.webview.postMessage({
+            type: 'status',
+            providers: results,
+            missingCloudProviders: missingCloud.map(([name]) => name),
+        });
     }
     async applyCodeBlock(code) {
         const editor = vscode.window.activeTextEditor;
@@ -277,22 +390,58 @@ class BankLocalViewProvider {
     }
     setTitleIfNeeded(session, prompt) {
         if (session.title === 'New chat') {
-            session.title = prompt.length > 60 ? prompt.slice(0, 57) + '…' : prompt;
+            session.title = prompt.length > 60 ? prompt.slice(0, 5) + '…' : prompt;
         }
+    }
+    /** Resolves which model handles this send, and the provider that serves it — or an explanatory error. */
+    resolveRoute(session, prompt) {
+        let decision;
+        try {
+            decision = (0, taskRouter_1.chooseModel)(this.config.models, this.config.routing, {
+                role: session.role,
+                requestedModelId: session.selectedModelId,
+                prompt,
+                recentLocalFailures: session.localFailureCount,
+            });
+        }
+        catch (err) {
+            this.postEvent(session.role, session.id, {
+                type: 'error',
+                text: String(err instanceof Error ? err.message : err),
+            });
+            return undefined;
+        }
+        if (!this.providers[decision.model.provider]) {
+            const isCloud = decision.model.tier === 'cloud';
+            this.postEvent(session.role, session.id, {
+                type: 'error',
+                text: isCloud
+                    ? `"${decision.model.label}" needs a Claude API key. Run "Bank Local Models: Set Claude API Key" from the command palette, then try again.`
+                    : `Provider "${decision.model.provider}" for "${decision.model.label}" is not configured.`,
+            });
+            return undefined;
+        }
+        return decision;
+    }
+    recordUsage(model, usage) {
+        if (!usage) {
+            return;
+        }
+        this.costTracker.record(model, usage.inputTokens, usage.outputTokens);
+        this.postCost();
     }
     async handleSend(session, prompt) {
         if (!this.view) {
             return;
         }
-        const role = 'general';
-        let roleConfig;
-        try {
-            roleConfig = (0, router_1.resolveRole)(this.config, role);
-        }
-        catch (err) {
-            this.postEvent(role, session.id, { type: 'error', text: String(err instanceof Error ? err.message : err) });
+        await this.providersReady;
+        const role = session.role;
+        const route = this.resolveRoute(session, prompt);
+        if (!route) {
             return;
         }
+        const { model } = route;
+        const provider = this.providers[model.provider];
         if (session.modelHistory.length === 0) {
             session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[role] });
         }
@@ -300,13 +449,13 @@ class BankLocalViewProvider {
         session.displayLog.push({ kind: 'user', text: prompt });
         this.setTitleIfNeeded(session, prompt);
         this.postTabs(role);
-        this.postEvent(role, session.id, { type: 'start' });
+        this.postEvent(role, session.id, { type: 'start', routeReason: route.reason, modelLabel: model.label });
         const abortController = new AbortController();
         this.abortControllers.set(session.id, abortController);
         this.postTabs(role);
         let fullResponse = '';
         try {
-            for await (const delta of (0, ollamaClient_1.streamChat)(this.config.endpoint, roleConfig.model, session.modelHistory, abortController.signal)) {
+            for await (const delta of provider.streamChat(model.model, session.modelHistory, abortController.signal)) {
                 fullResponse += delta;
                 this.postEvent(role, session.id, { type: 'delta', text: delta });
             }
@@ -323,8 +472,13 @@ class BankLocalViewProvider {
                 this.postEvent(role, session.id, { type: 'done' });
             }
             else {
-                const text = `Local model request failed: ${String(err instanceof Error ? err.message : err)}. ` +
-                    `Make sure Ollama is running and "${roleConfig.model}" has been pulled (see scripts/setup-local-models.sh).`;
+                if (model.tier === 'local') {
+                    session.localFailureCount += 1;
+                }
+                const text = `${model.label} request failed: ${String(err instanceof Error ? err.message : err)}. ` +
+                    (model.tier === 'local'
+                        ? 'Make sure Ollama is running and the model has been pulled (see scripts/setup-local-models.sh).'
+                        : 'Check your Claude API key and network connection.');
                 session.displayLog.push({ kind: 'error', text });
                 this.postEvent(role, session.id, { type: 'error', text });
             }
@@ -345,24 +499,25 @@ class BankLocalViewProvider {
      * (list_files/read_file/search_code/write_file), executing each requested
      * tool call and feeding the result back, until the model responds with
      * plain text and no further tool calls (or the iteration cap is hit).
+     * Routes per-turn: a run that starts local can escalate mid-conversation
+     * if local tool-calling keeps failing (see taskRouter.ts).
      */
     async handleAgentSend(session, prompt) {
         if (!this.view) {
             return;
         }
-        const role = 'code';
-        let roleConfig;
-        try {
-            roleConfig = (0, router_1.resolveRole)(this.config, role);
-        }
-        catch (err) {
-            this.postEvent(role, session.id, { type: 'error', text: String(err instanceof Error ? err.message : err) });
-            return;
-        }
+        await this.providersReady;
+        const role = session.role;
         if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
             this.postEvent(role, session.id, { type: 'error', text: 'Open a workspace folder before using the code agent.' });
             return;
         }
+        const route = this.resolveRoute(session, prompt);
+        if (!route) {
+            return;
+        }
+        let { model } = route;
+        let provider = this.providers[model.provider];
         if (session.modelHistory.length === 0) {
             session.modelHistory.push({ role: 'system', content: SYSTEM_PROMPTS[role] });
         }
@@ -370,14 +525,28 @@ class BankLocalViewProvider {
         session.displayLog.push({ kind: 'user', text: prompt });
         this.setTitleIfNeeded(session, prompt);
         this.postTabs(role);
-        this.postEvent(role, session.id, { type: 'start' });
+        this.postEvent(role, session.id, { type: 'start', routeReason: route.reason, modelLabel: model.label });
         const abortController = new AbortController();
         this.abortControllers.set(session.id, abortController);
         this.postTabs(role);
         try {
             for (let iteration = 0; iteration < MAX_AGENT_ITERATIONS; iteration++) {
-                const result = await (0, ollamaClient_1.chatWithTools)(this.config.endpoint, roleConfig.model, session.modelHistory, tools_1.TOOL_DEFINITIONS, abortController.signal);
-                if (!result.tool_calls || result.tool_calls.length === 0) {
+                const result = await provider.chatWithTools(model.model, session.modelHistory, tools_1.TOOL_DEFINITIONS, abortController.signal);
+                this.recordUsage(model, result.usage);
+                let toolCalls = result.tool_calls;
+                let displayText = result.content;
+                if (!toolCalls || toolCalls.length === 0) {
+                    const fallback = parseFallbackToolCalls(result.content);
+                    if (fallback) {
+                        toolCalls = fallback.calls;
+                        displayText = fallback.remainder;
+                    }
+                    else if (model.tier === 'local' && !result.content.trim()) {
+                        // Empty response with no recoverable tool call — a common local-model failure mode.
+                        session.localFailureCount += 1;
+                    }
+                }
+                if (!toolCalls || toolCalls.length === 0) {
                     session.modelHistory.push({ role: 'assistant', content: result.content });
                     session.displayLog.push({ kind: 'assistant', text: result.content });
                     this.postEvent(role, session.id, { type: 'delta', text: result.content });
@@ -387,21 +556,36 @@ class BankLocalViewProvider {
                     await this.persistSession(session);
                     return;
                 }
-                session.modelHistory.push({ role: 'assistant', content: result.content, tool_calls: result.tool_calls });
-                if (result.content.trim()) {
-                    session.displayLog.push({ kind: 'agent-note', text: result.content });
-                    this.postEvent(role, session.id, { type: 'agent-note', text: result.content });
+                session.modelHistory.push({ role: 'assistant', content: result.content, tool_calls: toolCalls });
+                if (displayText.trim()) {
+                    session.displayLog.push({ kind: 'agent-note', text: displayText });
+                    this.postEvent(role, session.id, { type: 'agent-note', text: displayText });
                 }
-                for (const call of result.tool_calls) {
+                let sawToolError = false;
+                for (const call of toolCalls) {
                     session.displayLog.push({ kind: 'tool-call', name: call.function.name, args: call.function.arguments });
                     this.postEvent(role, session.id, { type: 'agent-tool-call', name: call.function.name, args: call.function.arguments });
                     const toolResult = await (0, tools_1.executeTool)(call.function.name, call.function.arguments);
+                    if (toolResult.startsWith('Error running') || toolResult.startsWith('Unknown tool')) {
+                        sawToolError = true;
+                    }
                     const truncated = toolResult.length > MAX_TOOL_RESULT_CHARS
                         ? toolResult.slice(0, MAX_TOOL_RESULT_CHARS) + '\n… (truncated)'
                         : toolResult;
                     session.displayLog.push({ kind: 'tool-result', name: call.function.name, text: truncated });
                     this.postEvent(role, session.id, { type: 'agent-tool-result', name: call.function.name, result: truncated });
                     session.modelHistory.push({ role: 'tool', content: truncated, tool_call_id: call.id ?? call.function.name });
+                }
+                if (sawToolError && model.tier === 'local') {
+                    session.localFailureCount += 1;
+                    // Re-evaluate the route for the next iteration — enough failures escalate mid-conversation to a cloud model.
+                    const nextRoute = this.resolveRoute(session, prompt);
+                    if (nextRoute && nextRoute.model.id !== model.id) {
+                        model = nextRoute.model;
+                        provider = this.providers[model.provider];
+                        session.displayLog.push({ kind: 'agent-note', text: `Escalating to ${model.label}: ${nextRoute.reason}` });
+                        this.postEvent(role, session.id, { type: 'agent-note', text: `Escalating to ${model.label}: ${nextRoute.reason}` });
+                    }
                 }
             }
             const stoppedText = `Stopped after ${MAX_AGENT_ITERATIONS} tool-call rounds. Ask a follow-up to continue.`;
@@ -416,8 +600,13 @@ class BankLocalViewProvider {
                 this.postEvent(role, session.id, { type: 'done' });
             }
             else {
-                const text = `Local model request failed: ${String(err instanceof Error ? err.message : err)}. ` +
-                    `Make sure Ollama is running and "${roleConfig.model}" has been pulled (see scripts/setup-local-models.sh).`;
+                if (model.tier === 'local') {
+                    session.localFailureCount += 1;
+                }
+                const text = `${model.label} request failed: ${String(err instanceof Error ? err.message : err)}. ` +
+                    (model.tier === 'local'
+                        ? 'Make sure Ollama is running and the model has been pulled (see scripts/setup-local-models.sh).'
+                        : 'Check your Claude API key and network connection.');
                 session.displayLog.push({ kind: 'error', text });
                 this.postEvent(role, session.id, { type: 'error', text });
             }
@@ -502,7 +691,7 @@ class BankLocalViewProvider {
   .toolbar {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     padding: 4px 8px;
     border-bottom: 1px solid var(--vscode-panel-border);
   }
@@ -517,6 +706,17 @@ class BankLocalViewProvider {
   }
   .toolbar-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.15)); }
   .toolbar-btn.active { border-color: var(--vscode-focusBorder); }
+  #modelSelect {
+    flex: 1;
+    min-width: 0;
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
+    color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+    border: 1px solid var(--vscode-dropdown-border, var(--vscode-panel-border));
+    border-radius: 3px;
+    font-size: 11px;
+    padding: 2px 4px;
+  }
+  .cost-badge { font-size: 11px; opacity: 0.75; flex-shrink: 0; white-space: nowrap; }
   .session-panel {
     display: none;
     flex-direction: column;
@@ -554,13 +754,15 @@ class BankLocalViewProvider {
     opacity: 0.8;
     border-bottom: 1px solid var(--vscode-panel-border);
     display: flex;
-    align-items: center;
-    gap: 6px;
+    flex-direction: column;
+    gap: 3px;
   }
+  .status-row { display: flex; align-items: center; gap: 6px; }
   .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #999; flex-shrink: 0; }
   .status-dot.ok { background: #3fb950; }
   .status-dot.err { background: #f85149; }
   .status a { color: var(--vscode-textLink-foreground); cursor: pointer; margin-left: auto; }
+  .route-note { padding: 2px 10px 4px; font-size: 10px; opacity: 0.65; font-style: italic; }
   .messages { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
   .msg { padding: 8px 10px; border-radius: 6px; font-size: 13px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
   .msg.user { background: var(--vscode-input-background); align-self: flex-end; max-width: 90%; }
@@ -624,18 +826,28 @@ class BankLocalViewProvider {
   <div class="tab-strip" id="tabStrip-general"></div>
   <div class="tab-strip" id="tabStrip-code" style="display:none"></div>
   <div class="toolbar">
+    <select id="modelSelect"></select>
+    <button class="toolbar-btn" id="apiKeyBtn" title="Claude API key is stored in VS Code's encrypted secret storage — never in a file">Claude Key: …</button>
+    <button class="toolbar-btn" id="apiKeyClearBtn" title="Clear stored Claude API key" style="display:none">✕</button>
     <button class="toolbar-btn" id="historyBtn">History</button>
   </div>
   <div class="session-panel" id="sessionPanel"></div>
   <div class="status">
-    <span class="status-dot" id="statusDot"></span>
-    <span id="statusText">Checking Ollama…</span>
-    <a id="refreshStatus">refresh</a>
+    <div class="status-row">
+      <span class="status-dot" id="statusDot"></span>
+      <span id="statusText">Checking providers…</span>
+      <a id="refreshStatus">refresh</a>
+    </div>
+    <div class="status-row">
+      <span class="cost-badge" id="costBadge">Cloud spend this install: $0.0000</span>
+    </div>
   </div>
+  <div class="route-note" id="routeNote-general" style="display:none"></div>
+  <div class="route-note" id="routeNote-code" style="display:none"></div>
   <div class="messages" id="messages-general"></div>
   <div class="messages" id="messages-code" style="display:none"></div>
   <div class="input-row">
-    <textarea id="input" placeholder="Ask the local model…" rows="1"></textarea>
+    <textarea id="input" placeholder="Ask the model…" rows="1"></textarea>
     <button class="send" id="sendBtn">Send</button>
     <button class="send" id="stopBtn" style="display:none">Stop</button>
   </div>
@@ -647,19 +859,51 @@ class BankLocalViewProvider {
   const activeSessionId = { general: null, code: null };
   const tabsByRole = { general: [], code: [] };
   const historyByRole = { general: [], code: [] };
+  const modelOptionsByRole = { general: [], code: [] };
   const assistantBubble = { general: null, code: null };
   const assistantText = { general: '', code: '' };
 
   const roleTabs = document.querySelectorAll('.tab');
   const panels = { general: document.getElementById('messages-general'), code: document.getElementById('messages-code') };
+  const routeNotes = { general: document.getElementById('routeNote-general'), code: document.getElementById('routeNote-code') };
   const tabStrips = { general: document.getElementById('tabStrip-general'), code: document.getElementById('tabStrip-code') };
   const input = document.getElementById('input');
   const sendBtn = document.getElementById('sendBtn');
   const stopBtn = document.getElementById('stopBtn');
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
+  const costBadge = document.getElementById('costBadge');
+  const modelSelect = document.getElementById('modelSelect');
+  const apiKeyBtn = document.getElementById('apiKeyBtn');
+  const apiKeyClearBtn = document.getElementById('apiKeyClearBtn');
   const historyBtn = document.getElementById('historyBtn');
   const sessionPanel = document.getElementById('sessionPanel');
+
+  function activeTab() {
+    const tabs = tabsByRole[currentRole] || [];
+    return tabs.find((t) => t.id === activeSessionId[currentRole]);
+  }
+
+  function renderModelSelect() {
+    const options = modelOptionsByRole[currentRole] || [];
+    const active = activeTab();
+    const selected = active ? active.selectedModelId : 'auto';
+    modelSelect.innerHTML = '';
+    options.forEach((opt) => {
+      const el = document.createElement('option');
+      el.value = opt.id;
+      el.textContent = opt.tier === 'cloud' ? opt.label + ' $' : opt.label;
+      if (opt.id === selected) el.selected = true;
+      modelSelect.appendChild(el);
+    });
+  }
+
+  modelSelect.addEventListener('change', () => {
+    const active = activeTab();
+    if (!active) return;
+    active.selectedModelId = modelSelect.value;
+    vscode.postMessage({ type: 'selectModel', role: currentRole, id: active.id, modelId: modelSelect.value });
+  });
 
   roleTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -670,14 +914,16 @@ class BankLocalViewProvider {
       panels.code.style.display = currentRole === 'code' ? 'flex' : 'none';
       tabStrips.general.style.display = currentRole === 'general' ? 'flex' : 'none';
       tabStrips.code.style.display = currentRole === 'code' ? 'flex' : 'none';
+      routeNotes.general.style.display = 'none';
+      routeNotes.code.style.display = 'none';
+      renderModelSelect();
       updateSendState();
       if (historyOpen) renderHistoryPanel();
     });
   });
 
   function isActiveSessionSending() {
-    const tabs = tabsByRole[currentRole] || [];
-    const active = tabs.find((t) => t.id === activeSessionId[currentRole]);
+    const active = activeTab();
     return !!(active && active.sending);
   }
 
@@ -725,6 +971,9 @@ class BankLocalViewProvider {
     addBtn.addEventListener('click', () => vscode.postMessage({ type: 'newTab', role }));
     strip.appendChild(addBtn);
   }
+
+  apiKeyBtn.addEventListener('click', () => vscode.postMessage({ type: 'openApiKeyCommand' }));
+  apiKeyClearBtn.addEventListener('click', () => vscode.postMessage({ type: 'clearApiKeyCommand' }));
 
   historyBtn.addEventListener('click', () => {
     historyOpen = !historyOpen;
@@ -830,7 +1079,7 @@ class BankLocalViewProvider {
   }
 
   document.getElementById('refreshStatus').addEventListener('click', () => {
-    statusText.textContent = 'Checking Ollama…';
+    statusText.textContent = 'Checking providers…';
     statusDot.className = 'status-dot';
     vscode.postMessage({ type: 'checkStatus' });
   });
@@ -852,21 +1101,37 @@ class BankLocalViewProvider {
   window.addEventListener('message', (event) => {
     const msg = event.data;
     if (msg.type === 'status') {
-      if (msg.ok) {
-        statusDot.className = 'status-dot ok';
-        const roleSummary = msg.roles.map((r) => r.name + ' → ' + r.model).join(', ');
-        statusText.textContent = 'Ollama ' + msg.version + ' · ' + roleSummary;
-      } else {
-        statusDot.className = 'status-dot err';
-        statusText.textContent = 'Unreachable: ' + msg.error;
+      const allOk = msg.providers.length > 0 && msg.providers.every((p) => p.ok);
+      const anyOk = msg.providers.some((p) => p.ok);
+      statusDot.className = 'status-dot ' + (allOk ? 'ok' : anyOk ? '' : 'err');
+      const parts = msg.providers.map((p) => p.name + ': ' + (p.ok ? 'ok' : 'unreachable'));
+      let text = parts.join(' · ') || 'No providers configured';
+      const keyMissing = !!(msg.missingCloudProviders && msg.missingCloudProviders.length > 0);
+      if (keyMissing) {
+        text += ' · claude: no API key set';
       }
+      statusText.textContent = text;
+      apiKeyBtn.textContent = keyMissing ? 'Set Claude API Key…' : 'Claude Key: set ✓';
+      apiKeyClearBtn.style.display = keyMissing ? 'none' : 'inline-block';
+      return;
+    }
+    if (msg.type === 'cost') {
+      costBadge.textContent = 'Cloud spend this install: $' + msg.totalUsd.toFixed(4);
+      return;
+    }
+    if (msg.type === 'model-options') {
+      modelOptionsByRole[msg.role] = msg.options;
+      if (msg.role === currentRole) renderModelSelect();
       return;
     }
     if (msg.type === 'tabs') {
       tabsByRole[msg.role] = msg.tabs;
       activeSessionId[msg.role] = msg.activeId;
       renderTabStrip(msg.role);
-      if (msg.role === currentRole) updateSendState();
+      if (msg.role === currentRole) {
+        renderModelSelect();
+        updateSendState();
+      }
       return;
     }
     if (msg.type === 'history-list') {
@@ -876,7 +1141,10 @@ class BankLocalViewProvider {
     }
     if (msg.type === 'session-snapshot') {
       replaySnapshot(msg.role, msg.events);
-      if (msg.role === currentRole) updateSendState();
+      if (msg.role === currentRole) {
+        renderModelSelect();
+        updateSendState();
+      }
       return;
     }
     // Per-session streaming events: only render into the panel if this event
@@ -888,6 +1156,10 @@ class BankLocalViewProvider {
     if (msg.type === 'start') {
       assistantBubble[msg.role] = null;
       assistantText[msg.role] = '';
+      if (msg.routeReason) {
+        routeNotes[msg.role].textContent = (msg.modelLabel || '') + ' — ' + msg.routeReason;
+        routeNotes[msg.role].style.display = 'block';
+      }
     } else if (msg.type === 'delta') {
       if (!assistantBubble[msg.role]) {
         assistantBubble[msg.role] = addMessage(msg.role, 'assistant', '');
@@ -915,6 +1187,14 @@ class BankLocalViewProvider {
       }
     } else if (msg.type === 'error') {
       addMessage(msg.role, 'error', msg.text);
+      if (/Claude API key/.test(msg.text || '')) {
+        const btn = document.createElement('button');
+        btn.className = 'apply-btn';
+        btn.textContent = 'Set Claude API key…';
+        btn.addEventListener('click', () => vscode.postMessage({ type: 'openApiKeyCommand' }));
+        panels[msg.role].lastElementChild.appendChild(document.createElement('br'));
+        panels[msg.role].lastElementChild.appendChild(btn);
+      }
     }
   });
 

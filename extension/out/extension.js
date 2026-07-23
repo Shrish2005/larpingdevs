@@ -38,7 +38,16 @@ exports.deactivate = deactivate;
 const vscode = __importStar(require("vscode"));
 const router_1 = require("./router");
 const ollamaClient_1 = require("./ollamaClient");
+const registry_1 = require("./providers/registry");
 const webviewProvider_1 = require("./webviewProvider");
+/** The chat-participant surface (@bank-general / @bank-code) always uses the free local model for its role — full auto-routing to cloud lives in the side panel. */
+function localModelForRole(config, role) {
+    const local = (0, router_1.modelsForRole)(config.models, role).find((m) => m.tier === 'local');
+    if (!local) {
+        throw new Error(`No local model configured for role "${role}". Run scripts/setup-local-models.sh.`);
+    }
+    return local;
+}
 const SYSTEM_PROMPTS = {
     general: 'You are a helpful assistant for bank staff. Answer clearly and concisely. ' +
         'Do not fabricate figures, policies, or regulations; say when you are unsure.',
@@ -73,21 +82,22 @@ function extractSoleCodeBlock(markdown) {
 }
 function makeHandler(config, role) {
     return async (request, context, stream, token) => {
-        let roleConfig;
+        let localModel;
         try {
-            roleConfig = (0, router_1.resolveRole)(config, role);
+            localModel = localModelForRole(config, role);
         }
         catch (err) {
             stream.markdown(`⚠️ ${String(err instanceof Error ? err.message : err)}`);
             return;
         }
+        const endpoint = config.providers.ollama?.endpoint ?? 'http://127.0.0.1:11434';
         const messages = historyToMessages(context, role);
         messages.push({ role: 'user', content: request.prompt });
         const abortController = new AbortController();
         token.onCancellationRequested(() => abortController.abort());
         let fullResponse = '';
         try {
-            for await (const delta of (0, ollamaClient_1.streamChat)(config.endpoint, roleConfig.model, messages, abortController.signal)) {
+            for await (const delta of (0, ollamaClient_1.streamChat)(endpoint, localModel.model, messages, abortController.signal)) {
                 fullResponse += delta;
                 stream.markdown(delta);
             }
@@ -97,8 +107,8 @@ function makeHandler(config, role) {
                 return;
             }
             stream.markdown(`⚠️ Local model request failed: ${String(err instanceof Error ? err.message : err)}\n\n` +
-                `Make sure Ollama is running and \`${roleConfig.model}\` has been pulled ` +
-                '(see scripts/setup-local-models.sh).');
+                `Make sure Ollama is running and \`${localModel.model}\` has been pulled ` +
+                '(see scripts/setup-local-models.sh). For cost-aware routing across local and Claude models, use the Bank Local Models panel instead.');
             return;
         }
         const code = extractSoleCodeBlock(fullResponse);
@@ -118,17 +128,33 @@ function activate(context) {
     const general = vscode.chat.createChatParticipant('bankLocal.general', makeHandler(config, 'general'));
     const code = vscode.chat.createChatParticipant('bankLocal.code', makeHandler(config, 'code'));
     const checkCommand = vscode.commands.registerCommand('bankLocal.checkModels', async () => {
+        const endpoint = config.providers.ollama?.endpoint ?? 'http://127.0.0.1:11434';
         try {
-            const version = await (0, ollamaClient_1.checkVersion)(config.endpoint);
-            const roleSummary = Object.entries(config.roles)
-                .map(([roleName, roleConfig]) => `${roleName} -> ${roleConfig.model}`)
-                .join(', ');
-            vscode.window.showInformationMessage(`Ollama ${version} reachable at ${config.endpoint}. Roles: ${roleSummary}`);
+            const version = await (0, ollamaClient_1.checkVersion)(endpoint);
+            const roleSummary = config.models.map((m) => `${m.id} (${m.roles.join('/')}) -> ${m.model}`).join(', ');
+            vscode.window.showInformationMessage(`Ollama ${version} reachable at ${endpoint}. Configured models: ${roleSummary}`);
         }
         catch (err) {
-            vscode.window.showErrorMessage(`Cannot reach Ollama at ${config.endpoint}: ${String(err instanceof Error ? err.message : err)}. ` +
+            vscode.window.showErrorMessage(`Cannot reach Ollama at ${endpoint}: ${String(err instanceof Error ? err.message : err)}. ` +
                 'Run scripts/setup-local-models.sh.');
         }
+    });
+    const setApiKeyCommand = vscode.commands.registerCommand('bankLocal.setAnthropicApiKey', async () => {
+        const key = await vscode.window.showInputBox({
+            title: 'Claude API Key',
+            prompt: 'Paste your Anthropic API key (from console.anthropic.com). Stored in VS Code secret storage, never in a file.',
+            password: true,
+            ignoreFocusOut: true,
+        });
+        if (!key) {
+            return;
+        }
+        await context.secrets.store(registry_1.ANTHROPIC_API_KEY_SECRET, key.trim());
+        vscode.window.showInformationMessage('Claude API key saved. Cloud models are now available in the Bank Local Models panel.');
+    });
+    const clearApiKeyCommand = vscode.commands.registerCommand('bankLocal.clearAnthropicApiKey', async () => {
+        await context.secrets.delete(registry_1.ANTHROPIC_API_KEY_SECRET);
+        vscode.window.showInformationMessage('Claude API key cleared. Cloud models are now unavailable until you set a new key.');
     });
     const applyCommand = vscode.commands.registerCommand('bankLocal.applyCodeBlock', async (code) => {
         const editor = vscode.window.activeTextEditor;
@@ -142,7 +168,7 @@ function activate(context) {
         edit.replace(document.uri, fullRange, code);
         await vscode.workspace.applyEdit(edit);
     });
-    context.subscriptions.push(view, general, code, checkCommand, applyCommand);
+    context.subscriptions.push(view, general, code, checkCommand, applyCommand, setApiKeyCommand, clearApiKeyCommand);
 }
 function deactivate() { }
 //# sourceMappingURL=extension.js.map

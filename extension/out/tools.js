@@ -73,11 +73,21 @@ exports.TOOL_DEFINITIONS = [
         type: 'function',
         function: {
             name: 'search_code',
-            description: 'Search text files in the workspace for a literal substring or regex, returning matching lines with file/line numbers.',
+            description: 'Search text files in the workspace for one or more keywords/phrases/regexes (comma-separated), ' +
+                'returning matches grouped by file with surrounding context lines. Files matching more of the given ' +
+                'keywords are ranked first. Use this first when investigating a bug: search for the error message, ' +
+                'symptom, or related terms to find the relevant files before reading them.',
             parameters: {
                 type: 'object',
                 properties: {
-                    query: { type: 'string', description: 'Substring or regular expression to search for.' },
+                    query: {
+                        type: 'string',
+                        description: 'Comma-separated list of keywords, phrases, or regexes to search for (e.g. "TypeError, handleSubmit, /api/users").',
+                    },
+                    context: {
+                        type: 'number',
+                        description: 'Number of lines of context to show before/after each match. Defaults to 2.',
+                    },
                 },
                 required: ['query'],
             },
@@ -86,9 +96,26 @@ exports.TOOL_DEFINITIONS = [
     {
         type: 'function',
         function: {
+            name: 'search_definition',
+            description: 'Find where a function, class, variable, interface, or type is defined (not just referenced). ' +
+                'Use this after search_code turns up a symbol name, to jump straight to its source definition ' +
+                'across common languages (JS/TS, Python, Go, Java/C#, Rust).',
+            parameters: {
+                type: 'object',
+                properties: {
+                    symbol: { type: 'string', description: 'The exact name of the function, class, or variable to find the definition of.' },
+                },
+                required: ['symbol'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
             name: 'write_file',
-            description: 'Create or overwrite a file with the given full text content, given a path relative to the workspace root. ' +
-                'Always pass the complete intended file contents, not a partial diff.',
+            description: 'Create a brand-new file, or fully overwrite an existing one, with the given complete text content. ' +
+                'Always pass the complete intended file contents, not a partial diff. For fixing a bug in an existing ' +
+                'file, prefer edit_file instead — it is far more reliable for small, targeted changes.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -96,6 +123,25 @@ exports.TOOL_DEFINITIONS = [
                     content: { type: 'string', description: 'Complete new contents of the file.' },
                 },
                 required: ['path', 'content'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'edit_file',
+            description: 'Make a targeted fix to an existing file by replacing one exact snippet of its current content with new ' +
+                'content, without rewriting the whole file. This is the preferred way to fix a bug: read_file first, copy ' +
+                'the exact broken lines (matching whitespace) as old_content, and provide the corrected replacement as ' +
+                'new_content. old_content must match exactly once in the file, or the edit is rejected.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    path: { type: 'string', description: 'File path relative to the workspace root.' },
+                    old_content: { type: 'string', description: 'The exact existing snippet to replace (must match exactly, including whitespace).' },
+                    new_content: { type: 'string', description: 'The replacement text.' },
+                },
+                required: ['path', 'old_content', 'new_content'],
             },
         },
     },
@@ -131,21 +177,29 @@ async function readFile(relativePath) {
     }
     return Buffer.from(bytes).toString('utf8');
 }
-async function searchCode(query) {
-    if (!query.trim()) {
-        return 'search_code requires a non-empty query.';
-    }
-    let regex;
+function toRegex(term) {
     try {
-        regex = new RegExp(query, 'i');
+        return new RegExp(term, 'i');
     }
     catch {
-        regex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        return new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     }
+}
+async function searchCode(query, context) {
+    const terms = query
+        .split(',')
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0);
+    if (terms.length === 0) {
+        return 'search_code requires a non-empty query.';
+    }
+    const contextLines = context && context > 0 ? Math.min(context, 10) : 2;
+    const regexes = terms.map(toRegex).filter((r) => r !== undefined);
     const uris = await vscode.workspace.findFiles('**/*', EXCLUDE_GLOB, 2000);
-    const matches = [];
+    const fileMatches = [];
+    let totalHits = 0;
     for (const uri of uris) {
-        if (matches.length >= MAX_SEARCH_MATCHES) {
+        if (totalHits >= MAX_SEARCH_MATCHES) {
             break;
         }
         let text;
@@ -160,18 +214,84 @@ async function searchCode(query) {
             continue;
         }
         const lines = text.split('\n');
-        for (let i = 0; i < lines.length && matches.length < MAX_SEARCH_MATCHES; i++) {
-            if (regex.test(lines[i])) {
-                const relPath = vscode.workspace.asRelativePath(uri, false);
-                matches.push(`${relPath}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+        const relPath = vscode.workspace.asRelativePath(uri, false);
+        const match = { relPath, hits: 0, termsMatched: new Set(), blocks: [] };
+        for (let i = 0; i < lines.length && totalHits < MAX_SEARCH_MATCHES; i++) {
+            for (let t = 0; t < regexes.length; t++) {
+                if (regexes[t].test(lines[i])) {
+                    match.hits += 1;
+                    totalHits += 1;
+                    match.termsMatched.add(t);
+                    const start = Math.max(0, i - contextLines);
+                    const end = Math.min(lines.length - 1, i + contextLines);
+                    const block = [];
+                    for (let j = start; j <= end; j++) {
+                        const marker = j === i ? '>' : ' ';
+                        block.push(`  ${marker} ${j + 1}: ${lines[j].slice(0, 200)}`);
+                    }
+                    match.blocks.push(block.join('\n'));
+                    break;
+                }
+            }
+        }
+        if (match.hits > 0) {
+            fileMatches.push(match);
+        }
+    }
+    if (fileMatches.length === 0) {
+        return `No matches for "${terms.join(', ')}".`;
+    }
+    fileMatches.sort((a, b) => b.termsMatched.size - a.termsMatched.size || b.hits - a.hits);
+    const out = fileMatches.map((m) => `${m.relPath} (${m.hits} hit${m.hits === 1 ? '' : 's'}, ${m.termsMatched.size}/${regexes.length} keywords matched)\n${m.blocks.join('\n  --\n')}`);
+    const suffix = totalHits >= MAX_SEARCH_MATCHES ? `\n… (truncated at ${MAX_SEARCH_MATCHES} total hits)` : '';
+    return out.join('\n\n') + suffix;
+}
+const DEFINITION_PATTERNS = (symbol) => [
+    new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?function\\s*\\*?\\s+${symbol}\\s*\\(`),
+    new RegExp(`\\b(?:export\\s+)?(?:const|let|var)\\s+${symbol}\\s*[:=]`),
+    new RegExp(`\\bdef\\s+${symbol}\\s*\\(`),
+    new RegExp(`\\bfunc\\s*(?:\\([^)]*\\))?\\s+${symbol}\\s*\\(`),
+    new RegExp(`\\b(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?class\\s+${symbol}\\b`),
+    new RegExp(`\\b(?:export\\s+)?(?:interface|type)\\s+${symbol}\\b`),
+    new RegExp(`\\b(?:public|private|protected|internal|static|final)[\\w<>\\[\\],\\s]*\\b${symbol}\\s*\\(`),
+    new RegExp(`\\b(?:struct|enum|trait|impl)\\s+${symbol}\\b`),
+];
+async function searchDefinition(symbol) {
+    if (!symbol.trim()) {
+        return 'search_definition requires a non-empty symbol name.';
+    }
+    const escaped = symbol.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const patterns = DEFINITION_PATTERNS(escaped);
+    const uris = await vscode.workspace.findFiles('**/*', EXCLUDE_GLOB, 2000);
+    const results = [];
+    for (const uri of uris) {
+        if (results.length >= MAX_SEARCH_MATCHES) {
+            break;
+        }
+        let text;
+        try {
+            const bytes = await vscode.workspace.fs.readFile(uri);
+            if (bytes.byteLength > MAX_FILE_BYTES) {
+                continue;
+            }
+            text = Buffer.from(bytes).toString('utf8');
+        }
+        catch {
+            continue;
+        }
+        const lines = text.split('\n');
+        const relPath = vscode.workspace.asRelativePath(uri, false);
+        for (let i = 0; i < lines.length && results.length < MAX_SEARCH_MATCHES; i++) {
+            if (patterns.some((p) => p.test(lines[i]))) {
+                results.push(`${relPath}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
             }
         }
     }
-    if (matches.length === 0) {
-        return `No matches for "${query}".`;
+    if (results.length === 0) {
+        return `No definition found for "${symbol}". It may be defined dynamically, imported from a dependency, or named differently.`;
     }
-    const suffix = matches.length === MAX_SEARCH_MATCHES ? `\n… (truncated at ${MAX_SEARCH_MATCHES} matches)` : '';
-    return matches.join('\n') + suffix;
+    const suffix = results.length === MAX_SEARCH_MATCHES ? `\n… (truncated at ${MAX_SEARCH_MATCHES} results)` : '';
+    return results.join('\n') + suffix;
 }
 async function writeFile(relativePath, content) {
     const uri = resolveUri(relativePath);
@@ -184,6 +304,14 @@ async function writeFile(relativePath, content) {
     catch {
         existed = false;
     }
+    await saveFileContent(uri, content, existed);
+    const addedLines = content.split('\n').length;
+    const removedLines = previous.split('\n').length;
+    return existed
+        ? `Wrote ${relativePath} (${removedLines} → ${addedLines} lines).`
+        : `Created ${relativePath} (${addedLines} lines).`;
+}
+async function saveFileContent(uri, content, existed) {
     const edit = new vscode.WorkspaceEdit();
     if (existed) {
         const doc = await vscode.workspace.openTextDocument(uri);
@@ -197,11 +325,48 @@ async function writeFile(relativePath, content) {
     await vscode.workspace.applyEdit(edit);
     const doc = await vscode.workspace.openTextDocument(uri);
     await doc.save();
-    const addedLines = content.split('\n').length;
-    const removedLines = previous.split('\n').length;
-    return existed
-        ? `Wrote ${relativePath} (${removedLines} → ${addedLines} lines).`
-        : `Created ${relativePath} (${addedLines} lines).`;
+}
+function countOccurrences(haystack, needle) {
+    if (needle.length === 0) {
+        return 0;
+    }
+    let count = 0;
+    let index = haystack.indexOf(needle);
+    while (index !== -1) {
+        count += 1;
+        index = haystack.indexOf(needle, index + needle.length);
+    }
+    return count;
+}
+async function editFile(relativePath, oldContent, newContent) {
+    if (!oldContent) {
+        return 'edit_file requires a non-empty old_content snippet to match against the file.';
+    }
+    const uri = resolveUri(relativePath);
+    let current;
+    try {
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        current = Buffer.from(bytes).toString('utf8');
+    }
+    catch {
+        return `File "${relativePath}" does not exist. Use write_file to create a new file instead.`;
+    }
+    const occurrences = countOccurrences(current, oldContent);
+    if (occurrences === 0) {
+        return (`old_content was not found in "${relativePath}". It must match the file's current text exactly, ` +
+            `including whitespace and indentation — re-run read_file and copy the snippet verbatim.`);
+    }
+    if (occurrences > 1) {
+        return (`old_content matches ${occurrences} places in "${relativePath}". Include more surrounding context ` +
+            `in old_content so it uniquely identifies one location.`);
+    }
+    const matchIndex = current.indexOf(oldContent);
+    const lineNumber = current.slice(0, matchIndex).split('\n').length;
+    const updated = current.slice(0, matchIndex) + newContent + current.slice(matchIndex + oldContent.length);
+    await saveFileContent(uri, updated, true);
+    const oldLineCount = oldContent.split('\n').length;
+    const newLineCount = newContent.split('\n').length;
+    return `Edited "${relativePath}" at line ${lineNumber} (replaced ${oldLineCount} line(s) with ${newLineCount} line(s)).`;
 }
 /** Executes a tool call by name with pre-parsed JSON arguments, returning text to feed back to the model. */
 async function executeTool(name, args) {
@@ -212,9 +377,13 @@ async function executeTool(name, args) {
             case 'read_file':
                 return await readFile(String(args.path ?? ''));
             case 'search_code':
-                return await searchCode(String(args.query ?? ''));
+                return await searchCode(String(args.query ?? ''), typeof args.context === 'number' ? args.context : undefined);
+            case 'search_definition':
+                return await searchDefinition(String(args.symbol ?? ''));
             case 'write_file':
                 return await writeFile(String(args.path ?? ''), String(args.content ?? ''));
+            case 'edit_file':
+                return await editFile(String(args.path ?? ''), String(args.old_content ?? ''), String(args.new_content ?? ''));
             default:
                 return `Unknown tool "${name}".`;
         }

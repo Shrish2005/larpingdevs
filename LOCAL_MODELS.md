@@ -6,6 +6,12 @@ inside VS Code as chat participants:
 * `@bank-general` — general-purpose prompting (Q&A, drafting, summarization).
 * `@bank-code` — coding agent (code generation, refactors, directed edits).
 
+The **Bank Local Models** side panel goes further: it can also route to
+Claude in the cloud when a task needs it, picking the cheapest option
+automatically or letting you force a specific model per chat tab. See
+[ROUTING.md](./ROUTING.md) for the full architecture and how to add another
+model endpoint.
+
 ## 1. Download the models
 
 ```bash
@@ -48,6 +54,15 @@ In the Development Host's chat panel:
 
 Run **Bank Local Models: Check Ollama Status** from the command palette to
 confirm Ollama is reachable and see which model is mapped to each role.
+
+### Optional: enable Claude cloud escalation
+
+Run **Bank Local Models: Set Claude API Key** from the command palette and
+paste an API key from [console.anthropic.com](https://console.anthropic.com).
+The key is stored in VS Code's encrypted secret storage, never in a file.
+Once set, the panel's "Auto" mode will escalate to Claude for tasks the
+local model struggles with, and Claude models become selectable per chat
+tab. Clear it any time with **Bank Local Models: Clear Claude API Key**.
 
 ## Troubleshooting
 
